@@ -56,6 +56,7 @@ if [ "$MODE" = "working-tree" ]; then
     echo "== Working tree local ($SOURCE_REPO)"
     mkdir -p "$WORK/repo/infrastructure/postgres/init"
     cp "$SOURCE_REPO/infrastructure/postgres/provision-runtime-role.sql" "$WORK/repo/infrastructure/postgres/"
+    cp "$SOURCE_REPO/infrastructure/postgres/provision-backup-role.sql" "$WORK/repo/infrastructure/postgres/"
     cp "$SOURCE_REPO/infrastructure/postgres/init/"* "$WORK/repo/infrastructure/postgres/init/"
     chmod 0755 "$WORK/repo/infrastructure/postgres/init/02-create-app-role.sh"
 else
@@ -68,13 +69,14 @@ SQL_DIR="$WORK/repo/infrastructure/postgres"
 chmod -R a+rX "$WORK/repo"
 SCRIPT="$INIT_DIR/02-create-app-role.sh"
 
-if [ ! -f "$SCRIPT" ] || [ ! -f "$SQL_DIR/provision-runtime-role.sql" ]; then
+if [ ! -f "$SCRIPT" ] || [ ! -f "$SQL_DIR/provision-runtime-role.sql" ] || [ ! -f "$SQL_DIR/provision-backup-role.sql" ]; then
     echo "Origem sem os scripts de provisionamento"; exit 1
 fi
 # Conta bytes CR diretamente: o grep do Git Bash descarta CR em modo texto e não serviria de prova
 cr_count() { tr -dc '\r' < "$1" | wc -c | tr -d ' '; }
 check "script de init sem CR" "[ \"\$(cr_count '$SCRIPT')\" = 0 ]"
 check "SQL de provisionamento sem CR" "[ \"\$(cr_count '$SQL_DIR/provision-runtime-role.sql')\" = 0 ]"
+check "SQL de provisionamento de backup sem CR" "[ \"\$(cr_count '$SQL_DIR/provision-backup-role.sql')\" = 0 ]"
 check "shebang válido (#!/bin/sh)" "[ \"\$(head -n1 '$SCRIPT')\" = '#!/bin/sh' ]"
 if [ "$MODE" = "working-tree" ]; then
     check "bit de execução presente no working tree" "[ -x '$SOURCE_REPO/infrastructure/postgres/init/02-create-app-role.sh' ]"
@@ -630,6 +632,46 @@ check "login real após fallback postgres/postgres" \
 for secret in "$FB_APP_PW" "$FB_MED_PW" "$FB_MOD_PW"; do
     if logs_contain "$c_fb" "$secret"; then fail "senha do caso fallback ausente dos logs"; else pass "senha do caso fallback ausente dos logs"; fi
 done
+
+# ------------------------------------------------------------------------------
+# 8. Provisionamento da role dedicada de backup (provision-backup-role.sql / RST-02)
+#    Valida menor privilégio (sem pg_read_all_data) + ALTER DEFAULT PRIVILEGES
+#    para tabelas e sequences criadas futuramente pelo migrator no cenário gerenciado.
+# ------------------------------------------------------------------------------
+echo "== Provisionamento da role de backup e DEFAULT PRIVILEGES (provision-backup-role.sql)"
+MGD_BKP_PW="MgdBackup1-$RUN_ID"
+managed_sql "GRANT USAGE, CREATE ON SCHEMA public TO $MGD_MIG;" >/dev/null
+"$RUNTIME" cp "$SQL_DIR/provision-backup-role.sql" "$c_mgd:/tmp/provision-backup-role.sql"
+if printf '%s\n%s\n' "$MGD_BKP_PW" "$MGD_BKP_PW" | PGPASSWORD="$MGD_ADMIN_PW" "$RUNTIME" exec -i -e PGPASSWORD "$c_mgd" sh -c \
+        'setsid -w psql -X -q -v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" -U '"$MGD_ADMIN"' -d '"$MGD_DB"' -v backup_user=rewit_backup -v migrator_user='"$MGD_MIG"' -v mode=role -f /tmp/provision-backup-role.sql' >/dev/null 2>&1 \
+   && PGPASSWORD="$MGD_MIG_PW" "$RUNTIME" exec -e PGPASSWORD "$c_mgd" sh -c \
+        'psql -X -q -v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" -U '"$MGD_MIG"' -d '"$MGD_DB"' -v backup_user=rewit_backup -v migrator_user='"$MGD_MIG"' -v mode=privileges -f /tmp/provision-backup-role.sql' >/dev/null 2>&1; then
+    pass "provision-backup-role.sql executou em modo gerenciado (managed_admin mode=role + migrator mode=privileges)"
+else
+    fail "provision-backup-role.sql executou em modo gerenciado (managed_admin mode=role + migrator mode=privileges)"
+fi
+
+# Cria tabela + sequence FUTURAS sob o migrator (simulando migration futura após provisionamento)
+if PGPASSWORD="$MGD_MIG_PW" "$RUNTIME" exec -e PGPASSWORD "$c_mgd" sh -c \
+        'psql -X -q -v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" -U '"$MGD_MIG"' -d '"$MGD_DB"' \
+         -c "CREATE SEQUENCE public.prov_future_seq START 42;" \
+         -c "CREATE TABLE public.prov_future_tbl (id BIGINT DEFAULT nextval('\''public.prov_future_seq'\''), note TEXT);" \
+         -c "INSERT INTO public.prov_future_tbl (note) VALUES ('\''ok_future'\'');"' >/dev/null 2>&1; then
+    pass "migrator criou tabela e sequence futuras após provision-backup-role.sql"
+else
+    fail "migrator criou tabela e sequence futuras após provision-backup-role.sql"
+fi
+
+check "rewit_backup lê automaticamente tabela futura criada pelo migrator" \
+    "PGPASSWORD=\"\$MGD_BKP_PW\" \"$RUNTIME\" exec -e PGPASSWORD \"$c_mgd\" sh -c 'psql -X -q -At -h \"\$(hostname -i | cut -d\" \" -f1)\" -U rewit_backup -d '\"$MGD_DB\"' -c \"SELECT note FROM public.prov_future_tbl\"' 2>/dev/null | grep -qx 'ok_future'"
+
+check "rewit_backup lê automaticamente sequence futura criada pelo migrator" \
+    "PGPASSWORD=\"\$MGD_BKP_PW\" \"$RUNTIME\" exec -e PGPASSWORD \"$c_mgd\" sh -c 'psql -X -q -At -h \"\$(hostname -i | cut -d\" \" -f1)\" -U rewit_backup -d '\"$MGD_DB\"' -c \"SELECT last_value FROM public.prov_future_seq\"' 2>/dev/null | grep -qx '42'"
+
+check "rewit_backup permanece bloqueada de INSERT na tabela futura" \
+    "! PGPASSWORD=\"\$MGD_BKP_PW\" \"$RUNTIME\" exec -e PGPASSWORD \"$c_mgd\" sh -c 'psql -X -q -v ON_ERROR_STOP=1 -h \"\$(hostname -i | cut -d\" \" -f1)\" -U rewit_backup -d '\"$MGD_DB\"' -c \"INSERT INTO public.prov_future_tbl (note) VALUES (\x27denied\x27)\"' >/dev/null 2>&1"
+
+if logs_contain "$c_mgd" "$MGD_BKP_PW"; then fail "senha de rewit_backup ausente dos logs"; else pass "senha de rewit_backup ausente dos logs"; fi
 
 echo
 if [ "$FAILURES" -eq 0 ]; then
