@@ -268,8 +268,36 @@ jobs:
           set -euo pipefail
           bash infrastructure/docker/tests/migration-orchestration-test.sh
 
+  backup-restore-drill:
+    name: Drill de Backup, Restore e PITR
+    needs: [changes]
+    if: ${{ needs.changes.outputs.backup_restore_drill == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout pelo SHA imutável esperado
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Confirmar integridade do SHA checked out
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          ./scripts/ci/verify-head-sha.sh --expected "$EXPECTED_SHA"
+
+      - name: Configurar Java 25 LTS (Temurin) e cache Maven
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+
       - name: Executar drill descartável de backup, restore e PITR laboratorial (backup-restore-drill-test.sh)
-        if: ${{ needs.changes.outputs.backup_restore_drill == 'true' }}
         shell: bash
         env:
           BACKUP_DRILL_RUNTIME: docker
@@ -374,7 +402,7 @@ jobs:
 
   ci-gate:
     name: Status consolidado de CI
-    needs: [changes, governance, backend, admin, mobile]
+    needs: [changes, governance, backend, backup-restore-drill, admin, mobile]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -385,17 +413,19 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           GOVERNANCE_RESULT: ${{ needs.governance.result }}
           BACKEND_RESULT: ${{ needs.backend.result }}
+          BACKUP_RESTORE_DRILL_RESULT: ${{ needs.backup-restore-drill.result }}
           ADMIN_RESULT: ${{ needs.admin.result }}
           MOBILE_RESULT: ${{ needs.mobile.result }}
         run: |
           set -euo pipefail
 
           echo "Resumo de execução do CI:"
-          echo "  - changes    : ${CHANGES_RESULT}"
-          echo "  - governance : ${GOVERNANCE_RESULT}"
-          echo "  - backend    : ${BACKEND_RESULT}"
-          echo "  - admin      : ${ADMIN_RESULT}"
-          echo "  - mobile     : ${MOBILE_RESULT}"
+          echo "  - changes              : ${CHANGES_RESULT}"
+          echo "  - governance           : ${GOVERNANCE_RESULT}"
+          echo "  - backend              : ${BACKEND_RESULT}"
+          echo "  - backup-restore-drill : ${BACKUP_RESTORE_DRILL_RESULT}"
+          echo "  - admin                : ${ADMIN_RESULT}"
+          echo "  - mobile               : ${MOBILE_RESULT}"
 
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "ERRO: job obrigatório 'changes' não concluiu com sucesso (${CHANGES_RESULT})." >&2
@@ -408,6 +438,7 @@ jobs:
 
           for pair in \
             "backend:${BACKEND_RESULT}" \
+            "backup-restore-drill:${BACKUP_RESTORE_DRILL_RESULT}" \
             "admin:${ADMIN_RESULT}" \
             "mobile:${MOBILE_RESULT}"; do
             job="${pair%%:*}"
