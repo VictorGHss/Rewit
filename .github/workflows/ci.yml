@@ -24,6 +24,7 @@ jobs:
       backend: ${{ steps.filter.outputs.backend }}
       postgres_provisioning: ${{ steps.filter.outputs.postgres_provisioning }}
       migration_container: ${{ steps.filter.outputs.migration_container }}
+      backup_restore_drill: ${{ steps.filter.outputs.backup_restore_drill }}
       admin: ${{ steps.filter.outputs.admin }}
       mobile: ${{ steps.filter.outputs.mobile }}
     steps:
@@ -93,8 +94,11 @@ jobs:
             scripts/tests/ci-workflow-test.sh \
             scripts/tests/run-predeploy-migrations-test.sh \
             scripts/deploy/run-predeploy-migrations.sh \
+            scripts/deploy/pg-logical-backup.sh \
+            scripts/deploy/pg-logical-restore.sh \
             infrastructure/docker/tests/migration-orchestration-test.sh \
-            infrastructure/postgres/tests/provisioning-test.sh; do
+            infrastructure/postgres/tests/provisioning-test.sh \
+            infrastructure/postgres/tests/backup-restore-drill-test.sh; do
             bash -n "$script"
             echo "[OK] bash -n ${script}"
           done
@@ -123,9 +127,12 @@ jobs:
             scripts/tests/ci-workflow-test.sh \
             scripts/tests/run-predeploy-migrations-test.sh \
             scripts/deploy/run-predeploy-migrations.sh \
+            scripts/deploy/pg-logical-backup.sh \
+            scripts/deploy/pg-logical-restore.sh \
             infrastructure/docker/tests/migration-orchestration-test.sh \
             infrastructure/postgres/init/02-create-app-role.sh \
-            infrastructure/postgres/tests/provisioning-test.sh
+            infrastructure/postgres/tests/provisioning-test.sh \
+            infrastructure/postgres/tests/backup-restore-drill-test.sh
 
       - name: Validar workflows do GitHub Actions (actionlint v1.7.12)
         shell: bash
@@ -260,6 +267,15 @@ jobs:
         run: |
           set -euo pipefail
           bash infrastructure/docker/tests/migration-orchestration-test.sh
+
+      - name: Executar drill descartável de backup, restore e PITR laboratorial (backup-restore-drill-test.sh)
+        if: ${{ needs.changes.outputs.backup_restore_drill == 'true' }}
+        shell: bash
+        env:
+          BACKUP_DRILL_RUNTIME: docker
+        run: |
+          set -euo pipefail
+          bash infrastructure/postgres/tests/backup-restore-drill-test.sh
 
   admin:
     name: Admin Web (Node 24 + Vitest)

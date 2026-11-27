@@ -576,6 +576,66 @@ test_m01_production_contract_paths_trigger_migration_container() {
   (( failures == 0 ))
 }
 
+# ==============================================================================
+# 11. Escopo `backup_restore_drill` ativado para backup/restore, PG e migrations
+# ==============================================================================
+
+test_backup_restore_drill_scope_detection() {
+  local trigger_paths=(
+    "scripts/deploy/pg-logical-backup.sh"
+    "scripts/deploy/pg-logical-restore.sh"
+    "infrastructure/postgres/tests/backup-restore-drill-test.sh"
+    "backend/src/main/resources/db/migration/V47__example.sql"
+  )
+
+  local rel_path head_sha gh_out out_content
+  local failures=0
+  for rel_path in "${trigger_paths[@]}"; do
+    init_case_repo
+    mkdir -p -- "$(dirname "${CASE_REPO}/${rel_path}")"
+    printf '# fixture %s\n' "$rel_path" > "${CASE_REPO}/${rel_path}"
+    LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" add "$rel_path"
+    LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" commit -q -m "feat(deploy): testar escopo backup_restore_drill"
+    head_sha="$(LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" rev-parse HEAD)"
+
+    gh_out="${CASE_DIR}/backup-drill-scope.out"
+    run_cmd_in "$CASE_REPO" "$PATH" \
+      "$DETECT_CHANGES_BIN" \
+      --event pull_request \
+      --expected-head "$head_sha" \
+      --base "$BASE_SHA" \
+      --output "$gh_out"
+
+    assert_eq "0" "$LAST_RC" "detect-changes em ${rel_path} deve concluir com 0" || failures=$((failures + 1))
+    out_content="$(cat "$gh_out")"
+    assert_contains "$out_content" "backend=true" "${rel_path} deve ativar backend=true" || failures=$((failures + 1))
+    assert_contains "$out_content" "backup_restore_drill=true" "${rel_path} deve ativar backup_restore_drill=true" || failures=$((failures + 1))
+    assert_contains "$out_content" "admin=false" "${rel_path} não deve ativar admin" || failures=$((failures + 1))
+    assert_contains "$out_content" "mobile=false" "${rel_path} não deve ativar mobile" || failures=$((failures + 1))
+  done
+
+  # Alteração comum de backend fora de migrations/schema/deploy não deve disparar backup_restore_drill
+  init_case_repo
+  printf '// ajuste comum fora de backup/restore\n' >> "${CASE_REPO}/backend/src/App.java"
+  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" add backend/src/App.java
+  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" commit -q -m "fix(backend): ajuste fora de backup/restore"
+  head_sha="$(LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" rev-parse HEAD)"
+
+  gh_out="${CASE_DIR}/backup-drill-skip.out"
+  run_cmd_in "$CASE_REPO" "$PATH" \
+    "$DETECT_CHANGES_BIN" \
+    --event pull_request \
+    --expected-head "$head_sha" \
+    --base "$BASE_SHA" \
+    --output "$gh_out"
+
+  assert_eq "0" "$LAST_RC" "detect-changes em backend/src/App.java deve concluir com 0" || failures=$((failures + 1))
+  out_content="$(cat "$gh_out")"
+  assert_contains "$out_content" "backend=true" "backend/src/App.java deve ativar backend=true" || failures=$((failures + 1))
+  assert_contains "$out_content" "backup_restore_drill=false" "alteração comum de backend não deve disparar backup_restore_drill" || failures=$((failures + 1))
+  (( failures == 0 ))
+}
+
 printf '=== Executando suíte descartável de regressão dos helpers de CI (Fase 5 R1) ===\n'
 printf 'Diretório temporário isolado: %s\n\n' "$TEST_ROOT"
 
@@ -589,6 +649,7 @@ run_test "7. Mensagens multilinha preservam semântica de check-commit-msg e mer
 run_test "8. Caminhos com espaços, tab, aspas, Unicode e quebra de linha são tratados via -z" test_special_filenames_handled_safely_with_nul_output
 run_test "9. Escopo migration_container ativa para scripts/deploy/* sem duplicar PRs comuns" test_migration_container_scope_detection
 run_test "10. Regressão M-01: caminhos do contrato de produção ativam migration_container (adição e remoção)" test_m01_production_contract_paths_trigger_migration_container
+run_test "11. Escopo backup_restore_drill ativa para backup/restore, PG e migrations sem duplicar PRs comuns" test_backup_restore_drill_scope_detection
 
 printf '\n=== Resumo da Suíte (ci-workflow) ===\n'
 printf 'Total executados : %d\n' "$TESTS_RUN"
