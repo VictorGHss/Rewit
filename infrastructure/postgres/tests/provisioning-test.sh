@@ -671,6 +671,47 @@ check "rewit_backup lê automaticamente sequence futura criada pelo migrator" \
 check "rewit_backup permanece bloqueada de INSERT na tabela futura" \
     "! PGPASSWORD=\"\$MGD_BKP_PW\" \"$RUNTIME\" exec -e PGPASSWORD \"$c_mgd\" sh -c 'psql -X -q -v ON_ERROR_STOP=1 -h \"\$(hostname -i | cut -d\" \" -f1)\" -U rewit_backup -d '\"$MGD_DB\"' -c \"INSERT INTO public.prov_future_tbl (note) VALUES (\x27denied\x27)\"' >/dev/null 2>&1"
 
+# Regressão FINDING-007: tabela e sequence preexistentes sob owner distinto ($MGD_ADMIN)
+# devem fazer mode=privileges sob $MGD_MIG falhar em modo fail-closed até que SELECT exista em ambas
+if managed_sql "CREATE SEQUENCE public.prov_other_owner_seq START 7;" >/dev/null 2>&1 \
+   && managed_sql "CREATE TABLE public.prov_other_owner_tbl (id BIGINT DEFAULT nextval('public.prov_other_owner_seq'), note TEXT);" >/dev/null 2>&1 \
+   && managed_sql "INSERT INTO public.prov_other_owner_tbl (note) VALUES ('other_owner_ok');" >/dev/null 2>&1; then
+    pass "owner distinto ($MGD_ADMIN) criou tabela e sequence preexistentes em public"
+else
+    fail "owner distinto ($MGD_ADMIN) criou tabela e sequence preexistentes em public"
+fi
+
+# Sem SELECT na tabela nem na sequence -> mode=privileges sob migrator DEVE falhar
+bkp_fail_both_out="$(PGPASSWORD="$MGD_MIG_PW" "$RUNTIME" exec -e PGPASSWORD "$c_mgd" sh -c \
+    'psql -X -q -v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" -U '"$MGD_MIG"' -d '"$MGD_DB"' -v backup_user=rewit_backup -v migrator_user='"$MGD_MIG"' -v mode=privileges -f /tmp/provision-backup-role.sql' 2>&1 || true)"
+if printf '%s' "$bkp_fail_both_out" | grep -q 'não possui autoridade para conceder SELECT'; then
+    pass "FINDING-007: mode=privileges falha fail-closed diante de tabela/sequence preexistentes sob outro owner sem SELECT"
+else
+    fail "FINDING-007: mode=privileges deveria falhar fail-closed para objetos preexistentes sob outro owner (saida=${bkp_fail_both_out})"
+fi
+
+# Concede SELECT apenas na tabela (sequence ainda sem SELECT) -> DEVE continuar falhando!
+managed_sql "GRANT SELECT ON TABLE public.prov_other_owner_tbl TO rewit_backup;" >/dev/null
+bkp_fail_seq_out="$(PGPASSWORD="$MGD_MIG_PW" "$RUNTIME" exec -e PGPASSWORD "$c_mgd" sh -c \
+    'psql -X -q -v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" -U '"$MGD_MIG"' -d '"$MGD_DB"' -v backup_user=rewit_backup -v migrator_user='"$MGD_MIG"' -v mode=privileges -f /tmp/provision-backup-role.sql' 2>&1 || true)"
+if printf '%s' "$bkp_fail_seq_out" | grep -q 'sequence preexistente public.prov_other_owner_seq'; then
+    pass "FINDING-007: mode=privileges falha fail-closed quando sequence preexistente de outro owner permanece sem SELECT"
+else
+    fail "FINDING-007: mode=privileges deveria falhar fail-closed para sequence preexistente sem SELECT (saida=${bkp_fail_seq_out})"
+fi
+
+# Após o owner conceder SELECT também na sequence -> mode=privileges passa e rewit_backup lê ambos
+managed_sql "GRANT SELECT ON SEQUENCE public.prov_other_owner_seq TO rewit_backup;" >/dev/null
+if PGPASSWORD="$MGD_MIG_PW" "$RUNTIME" exec -e PGPASSWORD "$c_mgd" sh -c \
+        'psql -X -q -v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" -U '"$MGD_MIG"' -d '"$MGD_DB"' -v backup_user=rewit_backup -v migrator_user='"$MGD_MIG"' -v mode=privileges -f /tmp/provision-backup-role.sql' >/dev/null 2>&1; then
+    pass "FINDING-007: mode=privileges conclui após owner conceder SELECT na tabela e sequence preexistentes"
+else
+    fail "FINDING-007: mode=privileges deveria concluir após owner conceder SELECT em ambos os objetos"
+fi
+
+check "rewit_backup lê tabela e sequence preexistentes após concessão pelo owner" \
+    "PGPASSWORD=\"\$MGD_BKP_PW\" \"$RUNTIME\" exec -e PGPASSWORD \"$c_mgd\" sh -c 'psql -X -q -At -h \"\$(hostname -i | cut -d\" \" -f1)\" -U rewit_backup -d '\"$MGD_DB\"' -c \"SELECT note FROM public.prov_other_owner_tbl\"' 2>/dev/null | grep -qx 'other_owner_ok' && PGPASSWORD=\"\$MGD_BKP_PW\" \"$RUNTIME\" exec -e PGPASSWORD \"$c_mgd\" sh -c 'psql -X -q -At -h \"\$(hostname -i | cut -d\" \" -f1)\" -U rewit_backup -d '\"$MGD_DB\"' -c \"SELECT last_value FROM public.prov_other_owner_seq\"' 2>/dev/null | grep -qx '7'"
+
 if logs_contain "$c_mgd" "$MGD_BKP_PW"; then fail "senha de rewit_backup ausente dos logs"; else pass "senha de rewit_backup ausente dos logs"; fi
 
 echo

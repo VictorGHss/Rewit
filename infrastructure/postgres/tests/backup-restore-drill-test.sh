@@ -136,9 +136,29 @@ cleanup() {
     "$RUNTIME" volume rm -f "$v" >/dev/null 2>&1 || true
   done
   "$RUNTIME" network rm "$NETWORK_NAME" >/dev/null 2>&1 || true
+  if [[ -n "${ARTIFACTS_DIR:-}" && -d "${ARTIFACTS_DIR}" ]]; then
+    "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
+      -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RW}" \
+      "$PG_IMAGE" \
+      bash -c 'rm -rf /artifacts/* /artifacts/.[!.]* /artifacts/..?*' >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+artifacts_exec() {
+  "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
+    -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RW}" \
+    "$PG_IMAGE" \
+    bash -euo pipefail -c "$1"
+}
+
+artifacts_exec_stdin() {
+  "$RUNTIME" run --rm -i "${COMMON_LABELS[@]}" \
+    -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RW}" \
+    "$PG_IMAGE" \
+    bash -euo pipefail -c "$1"
+}
 
 pass() { printf '  [OK]    %s\n' "$1"; }
 fail() { printf '  [FALHA] %s\n' "$1" >&2; FAILURES=$((FAILURES + 1)); }
@@ -583,16 +603,33 @@ else
 fi
 
 GIT_REFUSE_HOST_LOG="${WORK}/backup-git-refuse-host.log"
-rc=0
-# Simula ambiente sem pg_dump no PATH para comprovar que o bloqueio de repo Git ocorre ANTES das dependências PG (DRL-01)
-PATH="/usr/bin:/bin" PGPASSWORD="$BACKUP_PASS" "$BACKUP_SCRIPT" \
-  --host 127.0.0.1 --dbname "$SRC_DB" --user "$BACKUP_USER" \
-  --output "${REPO_ROOT}/forbidden-backup-check.dump" >"$GIT_REFUSE_HOST_LOG" 2>&1 || rc=$?
-if (( rc == 2 )) && grep -q 'repositório Git' "$GIT_REFUSE_HOST_LOG" && ! grep -q 'dependência obrigatória ausente' "$GIT_REFUSE_HOST_LOG"; then
-  pass "pg-logical-backup.sh no host recusa repo Git ANTES de exigir pg_dump (DRL-01, exit=2)"
+# Ambiente sintético determinístico no host (FINDING-006): contém bash/git/utilitários
+# básicos, mas comprovadamente SEM pg_dump, pg_restore nem psql no PATH.
+NO_PG_BIN="${WORK}/no-pg-bin"
+mkdir -p "$NO_PG_BIN"
+for tool_name in bash env git dirname basename mkdir stat mktemp chmod rm grep awk sed tr head tail cat cut wc find date ln mv sha256sum openssl; do
+  tool_path="$(command -v "$tool_name" 2>/dev/null || true)"
+  if [[ -n "$tool_path" ]]; then
+    ln -sf "$tool_path" "${NO_PG_BIN}/${tool_name}"
+  fi
+done
+if PATH="$NO_PG_BIN" command -v pg_dump >/dev/null 2>&1 \
+   || PATH="$NO_PG_BIN" command -v pg_restore >/dev/null 2>&1 \
+   || PATH="$NO_PG_BIN" command -v psql >/dev/null 2>&1; then
+  fail "ambiente sintético NO_PG_BIN não deveria expor pg_dump/pg_restore/psql"
 else
-  cat "$GIT_REFUSE_HOST_LOG" >&2
-  fail "pg-logical-backup.sh no host deveria recusar repo Git especificamente com exit=2 (obtido=${rc})"
+  rc=0
+  PATH="$NO_PG_BIN" PGPASSWORD="$BACKUP_PASS" "$BACKUP_SCRIPT" \
+    --host 127.0.0.1 --dbname "$SRC_DB" --user "$BACKUP_USER" \
+    --output "${REPO_ROOT}/forbidden-backup-check.dump" >"$GIT_REFUSE_HOST_LOG" 2>&1 || rc=$?
+  if (( rc == 2 )) && grep -q 'repositório Git' "$GIT_REFUSE_HOST_LOG" \
+     && ! grep -q 'dependência obrigatória ausente' "$GIT_REFUSE_HOST_LOG" \
+     && ! grep -qi 'command not found' "$GIT_REFUSE_HOST_LOG"; then
+    pass "pg-logical-backup.sh no host sem pg_dump/pg_restore/psql no PATH recusa repo Git ANTES de exigir dependências PG (DRL-01/FINDING-006, exit=2)"
+  else
+    cat "$GIT_REFUSE_HOST_LOG" >&2
+    fail "pg-logical-backup.sh no host deveria recusar repo Git especificamente com exit=2 (obtido=${rc})"
+  fi
 fi
 
 # 5a-extra. Role de runtime e frase-chave curta
@@ -625,9 +662,8 @@ else
   fail "pg-logical-backup.sh deveria recusar frase-chave curta com exit=2 (obtido=${rc})"
 fi
 
-# 5b. Regressões BKP-01: symlink quebrado no caminho do dump E no caminho do sidecar
-ln -s /nonexistent/broken-target-dump "${ARTIFACTS_DIR}/broken-dump.symlink"
-ln -s /nonexistent/broken-target-sha "${ARTIFACTS_DIR}/broken-sha.dump.enc.sha256"
+# 5b. Regressões BKP-01 / FINDING-007: symlinks quebrados (dump/sidecar) e destino transformado em diretório (ln -T --)
+artifacts_exec 'ln -s /nonexistent/broken-target-dump /artifacts/broken-dump.symlink && ln -s /nonexistent/broken-target-sha /artifacts/broken-sha.dump.enc.sha256'
 
 SYMLINK_DUMP_LOG="${WORK}/bkp-symlink-dump.log"
 rc=0
@@ -664,13 +700,51 @@ PGPASSWORD="$BACKUP_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
     --host rewit-pg-src --dbname "$SRC_DB" --user "$BACKUP_USER" --sslrootcert /certs/ca.crt \
     --encrypt-passphrase-env REWIT_BACKUP_ENC_KEY --output /artifacts/broken-sha.dump.enc \
   >"$SYMLINK_SHA_LOG" 2>&1 || rc=$?
-if (( rc == 2 )) && grep -q 'symlink' "$SYMLINK_SHA_LOG" && [[ ! -e "${ARTIFACTS_DIR}/broken-sha.dump.enc" ]]; then
+if (( rc == 2 )) && grep -q 'symlink' "$SYMLINK_SHA_LOG" && ! artifacts_exec 'test -e /artifacts/broken-sha.dump.enc'; then
   pass "BKP-01: symlink quebrado no sidecar SHA-256 recusado sem publicar artefato (exit=2)"
 else
   cat "$SYMLINK_SHA_LOG" >&2
   fail "BKP-01: symlink quebrado no sidecar deveria retornar exit=2 (obtido=${rc})"
 fi
-rm -f "${ARTIFACTS_DIR}/broken-dump.symlink" "${ARTIFACTS_DIR}/broken-sha.dump.enc.sha256"
+artifacts_exec 'rm -f /artifacts/broken-dump.symlink /artifacts/broken-sha.dump.enc.sha256'
+
+# 5b-dir. Regressão FINDING-007: corrida onde destino se transforma em diretório durante o backup (`ln -T --` não pode publicar dentro do diretório)
+DIR_RACE_LOG="${WORK}/bkp-dir-race.log"
+DIR_RACE_CTR="rewit-${RUN_ID}-bkp-dir-race"
+CONTAINERS+=("$DIR_RACE_CTR")
+PGPASSWORD="$BACKUP_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+"$RUNTIME" run -d --name "$DIR_RACE_CTR" "${COMMON_LABELS[@]}" --network "$NETWORK_NAME" \
+  -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY \
+  -v "${SCRIPTS_STAGE}:/opt/rewit/deploy:${MOUNT_RO}" \
+  -v "${CERT_DIR}:/certs:${MOUNT_RO}" \
+  -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RW}" \
+  "$PG_IMAGE" \
+  bash -c '
+    /opt/rewit/deploy/pg-logical-backup.sh \
+      --host rewit-pg-src --dbname '"$SRC_DB"' --user '"$BACKUP_USER"' --sslrootcert /certs/ca.crt \
+      --encrypt-passphrase-env REWIT_BACKUP_ENC_KEY --output /artifacts/dir-race.dump.enc &
+    bkp_pid=$!
+    for _ in $(seq 1 100); do
+      if find /artifacts -maxdepth 1 -type d -name ".rewit-pg-backup.*" | grep -q .; then
+        mkdir -p /artifacts/dir-race.dump.enc
+        break
+      fi
+      sleep 0.05
+    done
+    wait "$bkp_pid"
+  ' >/dev/null
+DIR_RACE_EXIT="$("$RUNTIME" wait "$DIR_RACE_CTR")"
+"$RUNTIME" logs "$DIR_RACE_CTR" >"$DIR_RACE_LOG" 2>&1 || true
+DIR_RACE_INNER_COUNT="$(artifacts_exec 'find /artifacts/dir-race.dump.enc -mindepth 1 2>/dev/null | wc -l')"
+DIR_RACE_TMP_LEFTOVERS="$(artifacts_exec 'find /artifacts -maxdepth 1 -name ".rewit-pg-*" | wc -l')"
+if [[ "$DIR_RACE_EXIT" == "4" && "$DIR_RACE_INNER_COUNT" == "0" && "$DIR_RACE_TMP_LEFTOVERS" == "0" ]] \
+   && ! artifacts_exec 'test -e /artifacts/dir-race.dump.enc.sha256'; then
+  pass "FINDING-007: destino transformado em diretório durante corrida recusado por ln -T -- (exit=4, 0 arquivos no diretório, 0 sidecar/temporários)"
+else
+  cat "$DIR_RACE_LOG" >&2
+  fail "FINDING-007: corrida de destino-diretório falhou (exit=${DIR_RACE_EXIT}, inner=${DIR_RACE_INNER_COUNT}, tmp=${DIR_RACE_TMP_LEFTOVERS})"
+fi
+artifacts_exec 'rm -rf /artifacts/dir-race.dump.enc /artifacts/dir-race.dump.enc.sha256'
 
 # 5c. Backup real autenticado (REWIT-PG-BACKUP-V1: PBKDF2 600k + AES-256-CBC + HMAC-SHA256 EtM)
 BACKUP_LOG="${WORK}/backup-enc.log"
@@ -699,12 +773,133 @@ else
 fi
 assert_no_leak_in_file "logs do pg-logical-backup.sh" "$BACKUP_LOG"
 
-DUMP_MODE="$(stat -c '%a' "${ARTIFACTS_DIR}/rewit-drill.dump.enc")"
-SHA_MODE="$(stat -c '%a' "${ARTIFACTS_DIR}/rewit-drill.dump.enc.sha256")"
+DUMP_MODE="$(artifacts_exec 'stat -c "%a" /artifacts/rewit-drill.dump.enc')"
+SHA_MODE="$(artifacts_exec 'stat -c "%a" /artifacts/rewit-drill.dump.enc.sha256')"
 if [[ "$DUMP_MODE" == "600" && "$SHA_MODE" == "600" ]]; then
   pass "permissões estritas 0600 comprovadas no artefato autenticado e no sidecar .sha256"
 else
   fail "permissões inesperadas nos artefatos (dump=${DUMP_MODE}, sha=${SHA_MODE})"
+fi
+
+# 5c-1. Regressão independente FINDING-001: vetor oficial RFC 4231 Test Case 1 exercitando
+#       a função REAL write_hmac_pads() + hmac_sha256_files() de backup e restore + 256 bytes
+RFC4231_LOG="${WORK}/rfc4231-hmac.log"
+if "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
+   -v "${SCRIPTS_STAGE}:/opt/rewit/deploy:${MOUNT_RO}" \
+   "$PG_IMAGE" \
+   bash -euo pipefail -c '
+     [[ "$(type -t printf)" == "builtin" ]] || { echo "printf não é builtin" >&2; exit 1; }
+     tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT
+     printf "Hi There" > "$tmp/msg"
+     expected_tc1="b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+     key_tc1="0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+
+     for script in /opt/rewit/deploy/pg-logical-backup.sh /opt/rewit/deploy/pg-logical-restore.sh; do
+       fn_file="$tmp/fns.sh"
+       sed -n "/^write_hmac_pads()/,/^}/p" "$script" > "$fn_file"
+       sed -n "/^hmac_sha256_files()/,/^}/p" "$script" >> "$fn_file"
+       grep -q "^write_hmac_pads()" "$fn_file" || { echo "write_hmac_pads ausente em $script" >&2; exit 1; }
+       grep -q "^hmac_sha256_files()" "$fn_file" || { echo "hmac_sha256_files ausente em $script" >&2; exit 1; }
+       # shellcheck disable=SC1090
+       source "$fn_file"
+       write_hmac_pads "$key_tc1" "$tmp/ipad" "$tmp/opad"
+       ipad_sz="$(stat -c "%s" "$tmp/ipad")"
+       opad_sz="$(stat -c "%s" "$tmp/opad")"
+       [[ "$ipad_sz" == "64" && "$opad_sz" == "64" ]] || { echo "pads != 64 bytes ($ipad_sz/$opad_sz) em $script" >&2; exit 1; }
+       got="$(hmac_sha256_files "$tmp/ipad" "$tmp/opad" "$tmp/msg")"
+       [[ "$got" == "$expected_tc1" ]] || { echo "RFC 4231 TC1 divergiu em $script: got=$got expected=$expected_tc1" >&2; exit 1; }
+       echo "OK $script rfc4231_tc1=$got ipad=$ipad_sz opad=$opad_sz"
+     done
+
+     # Verifica todos os 256 valores de byte (0..255) no builtin printf %b
+     all_oct=""
+     for (( i = 0; i < 256; i++ )); do
+       builtin printf -v all_oct "%s\\\\0%03o" "$all_oct" "$i"
+     done
+     builtin printf "%b" "$all_oct" > "$tmp/all256"
+     all_sha="$(sha256sum "$tmp/all256" | awk "{print \$1}")"
+     [[ "$(stat -c "%s" "$tmp/all256")" == "256" && "$all_sha" == "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880" ]] || {
+       echo "falha na codificação de todos os 256 bytes: sha=$all_sha" >&2; exit 1;
+     }
+     echo "OK all256 sha256=$all_sha"
+   ' >"$RFC4231_LOG" 2>&1; then
+  pass "FINDING-001: RFC 4231 Test Case 1 (write_hmac_pads real em backup/restore) + 256 bytes comprovados"
+else
+  cat "$RFC4231_LOG" >&2
+  fail "FINDING-001: verificação RFC 4231 Test Case 1 falhou"
+fi
+
+# 5c-2. Regressão independente FINDING-001: verificador Python 3 (hashlib + hmac, zero reuso de write_hmac_pads)
+#       validando o artefato real REWIT-PG-BACKUP-V1 (stream via container para manter 0600 sem leitura no host)
+PY_VERIFY_LOG="${WORK}/py-independent-verify.log"
+PY_VERIFY_SCRIPT="${WORK}/verify_rewit_envelope.py"
+cat > "$PY_VERIFY_SCRIPT" <<'PYEOF'
+import hashlib, hmac, os, subprocess, sys
+
+raw = sys.stdin.buffer.read()
+sep = b"---CIPHERTEXT---\n"
+idx = raw.find(sep)
+assert idx > 0, "separador ---CIPHERTEXT--- ausente"
+
+header_block = raw[:idx]
+ciphertext = raw[idx + len(sep):]
+lines = header_block.decode("ascii").splitlines()
+assert lines[0] == "REWIT-PG-BACKUP-V1", f"magic inválido: {lines[0]!r}"
+
+fields = {}
+auth_lines = [lines[0]]
+for line in lines[1:]:
+    k, v = line.split("=", 1)
+    assert k not in fields, f"campo duplicado: {k}"
+    fields[k] = v
+    if k != "mac_hex":
+        auth_lines.append(line)
+
+assert fields["format_version"] == "1"
+assert fields["cipher"] == "aes-256-cbc-etm-hmac-sha256"
+assert fields["kdf"] == "pbkdf2-hmac-sha256"
+assert fields["kdf_iter"] == "600000"
+assert fields["mac_alg"] == "hmac-sha256"
+assert len(ciphertext) == int(fields["ciphertext_bytes"]), (len(ciphertext), fields["ciphertext_bytes"])
+
+passphrase = os.environ["REWIT_BACKUP_ENC_KEY"].encode("utf-8")
+kdf_salt = bytes.fromhex(fields["kdf_salt"])
+
+# OpenSSL enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 deriva 32B key + 16B iv
+ikm = hashlib.pbkdf2_hmac("sha256", passphrase, kdf_salt, 600000, dklen=48)[:32]
+enc_key = hmac.new(ikm, b"rewit-pg-backup-v1-enc\x01", hashlib.sha256).hexdigest()
+mac_key = hmac.new(ikm, b"rewit-pg-backup-v1-mac\x01", hashlib.sha256).digest()
+assert enc_key != mac_key.hex(), "ENC_KEY e MAC_KEY devem ser independentes"
+
+auth_header_bytes = ("\n".join(auth_lines) + "\n").encode("ascii")
+computed_mac = hmac.new(mac_key, auth_header_bytes + sep + ciphertext, hashlib.sha256).hexdigest()
+assert hmac.compare_digest(computed_mac, fields["mac_hex"]), (
+    f"HMAC independente divergiu: computed={computed_mac} envelope={fields['mac_hex']}"
+)
+
+# Comprova também que a ENC_KEY derivada independentemente em Python decifra para um dump PG custom válido (magic PGDMP)
+env = dict(os.environ)
+env["_PY_IND_ENC_KEY"] = enc_key
+dec = subprocess.run(
+    ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "1", "-md", "sha256",
+     "-S", fields["enc_salt"], "-pass", "env:_PY_IND_ENC_KEY"],
+    input=ciphertext, capture_output=True, env=env, check=True,
+)
+assert dec.stdout[:5] == b"PGDMP", f"plaintext decifrado não possui magic PGDMP: {dec.stdout[:16]!r}"
+print(f"OK independent_hmac={computed_mac} ct_bytes={len(ciphertext)} plaintext_magic=PGDMP")
+PYEOF
+if command -v python3 >/dev/null 2>&1; then
+  if "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
+       -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RO}" \
+       "$PG_IMAGE" cat /artifacts/rewit-drill.dump.enc \
+     | REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" python3 "$PY_VERIFY_SCRIPT" >"$PY_VERIFY_LOG" 2>&1; then
+    pass "FINDING-001: verificador independente Python (hashlib PBKDF2 + hmac) validou PBKDF2, ENC_KEY/MAC_KEY e HMAC do artefato real REWIT-PG-BACKUP-V1"
+  else
+    cat "$PY_VERIFY_LOG" >&2
+    fail "FINDING-001: verificador independente Python rejeitou artefato real REWIT-PG-BACKUP-V1"
+  fi
+else
+  fail "FINDING-001: python3 ausente no host para verificador independente de REWIT-PG-BACKUP-V1"
 fi
 
 # 5d. Recusa sobrescrever artefato existente
@@ -756,14 +951,16 @@ PID_BKP2=$!
 
 RC_BKP1=0; wait "$PID_BKP1" || RC_BKP1=$?
 RC_BKP2=0; wait "$PID_BKP2" || RC_BKP2=$?
-if (( (RC_BKP1 == 0 && RC_BKP2 != 0) || (RC_BKP1 != 0 && RC_BKP2 == 0) )) && [[ -f "${ARTIFACTS_DIR}/race-target.dump.enc" && -f "${ARTIFACTS_DIR}/race-target.dump.enc.sha256" ]]; then
+if (( (RC_BKP1 == 0 && RC_BKP2 != 0) || (RC_BKP1 != 0 && RC_BKP2 == 0) )) \
+   && artifacts_exec 'test -f /artifacts/race-target.dump.enc && test -f /artifacts/race-target.dump.enc.sha256'; then
   pass "BKP-01: corrida concorrente de 2 backups no mesmo destino — 1 venceu e 1 falhou sem sobrescrita (rc=${RC_BKP1}/${RC_BKP2})"
 else
   fail "BKP-01: corrida concorrente de backup teve resultado inesperado (rc=${RC_BKP1}/${RC_BKP2})"
 fi
-rm -f "${ARTIFACTS_DIR}/race-target.dump.enc" "${ARTIFACTS_DIR}/race-target.dump.enc.sha256"
+artifacts_exec 'rm -f /artifacts/race-target.dump.enc /artifacts/race-target.dump.enc.sha256'
 
-# 5f. Regressão BKP-01: interrupção por SIGTERM durante backup não deixa artefato final parcial nem diretório temporário
+# 5f. Regressão BKP-01 / FINDING-006: interrupção por SIGTERM durante backup retorna exatamente 143
+#     e não deixa artefato final parcial nem diretório temporário
 SIG_BKP_CTR="rewit-${RUN_ID}-bkp-sigterm"
 CONTAINERS+=("$SIG_BKP_CTR")
 PGPASSWORD="$BACKUP_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
@@ -773,13 +970,28 @@ PGPASSWORD="$BACKUP_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
   -v "${CERT_DIR}:/certs:${MOUNT_RO}" \
   -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RW}" \
   "$PG_IMAGE" \
-  bash -c '/opt/rewit/deploy/pg-logical-backup.sh --host rewit-pg-src --dbname '"$SRC_DB"' --user '"$BACKUP_USER"' --sslrootcert /certs/ca.crt --encrypt-passphrase-env REWIT_BACKUP_ENC_KEY --output /artifacts/sigterm-interrupted.dump.enc & pid=$!; sleep 0.2; kill -TERM "$pid" 2>/dev/null || true; wait "$pid"' >/dev/null
-"$RUNTIME" wait "$SIG_BKP_CTR" >/dev/null 2>&1 || true
-TMP_LEFTOVERS="$(find "$ARTIFACTS_DIR" -maxdepth 1 -name '.rewit-pg-*' | wc -l)"
-if [[ ! -e "${ARTIFACTS_DIR}/sigterm-interrupted.dump.enc" && ! -e "${ARTIFACTS_DIR}/sigterm-interrupted.dump.enc.sha256" ]] && (( TMP_LEFTOVERS == 0 )); then
-  pass "BKP-01: interrupção por SIGTERM limpou temporários e não publicou artefato parcial"
+  bash -c '
+    /opt/rewit/deploy/pg-logical-backup.sh \
+      --host rewit-pg-src --dbname '"$SRC_DB"' --user '"$BACKUP_USER"' --sslrootcert /certs/ca.crt \
+      --encrypt-passphrase-env REWIT_BACKUP_ENC_KEY --output /artifacts/sigterm-interrupted.dump.enc &
+    pid=$!
+    for _ in $(seq 1 100); do
+      if find /artifacts -maxdepth 1 -type d -name ".rewit-pg-backup.*" | grep -q .; then
+        kill -TERM "$pid"
+        break
+      fi
+      sleep 0.05
+    done
+    wait "$pid"
+  ' >/dev/null
+SIG_WAIT_EXIT="$("$RUNTIME" wait "$SIG_BKP_CTR")"
+TMP_LEFTOVERS="$(artifacts_exec 'find /artifacts -maxdepth 1 -name ".rewit-pg-*" | wc -l')"
+if [[ "$SIG_WAIT_EXIT" == "143" ]] \
+   && ! artifacts_exec 'test -e /artifacts/sigterm-interrupted.dump.enc || test -e /artifacts/sigterm-interrupted.dump.enc.sha256' \
+   && (( TMP_LEFTOVERS == 0 )); then
+  pass "BKP-01/FINDING-006: interrupção por SIGTERM retornou exit=143, limpou temporários e não publicou artefato parcial"
 else
-  fail "BKP-01: interrupção por SIGTERM deixou arquivo final ou temporário residual (tmp=${TMP_LEFTOVERS})"
+  fail "BKP-01/FINDING-006: interrupção por SIGTERM falhou (exit=${SIG_WAIT_EXIT}, tmp=${TMP_LEFTOVERS})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -797,19 +1009,24 @@ run_restore_in_pg() {
     "${extra_env[@]}"
 }
 
-# 6a. CRY-01 (OBRIGATÓRIO): altera 1 byte do ciphertext E recalcula o sidecar SHA-256 para coincidir!
-#     O restore DEVE rejeitar por falha de autenticação HMAC-SHA256 ANTES de descriptografar,
-#     tanto COM o sidecar recalculado quanto SEM sidecar algum.
-cp "${ARTIFACTS_DIR}/rewit-drill.dump.enc" "${ARTIFACTS_DIR}/tampered-ct.dump.enc"
-TAMPER_SIZE="$(stat -c '%s' "${ARTIFACTS_DIR}/tampered-ct.dump.enc")"
-TAMPER_OFFSET=$((TAMPER_SIZE - 8))
-ORIG_BYTE_HEX="$(od -An -tx1 -j "$TAMPER_OFFSET" -N 1 "${ARTIFACTS_DIR}/tampered-ct.dump.enc" | tr -d ' \n')"
-FLIP_VAL=$(( 16#${ORIG_BYTE_HEX} ^ 0xFF ))
-printf "\\$(printf '%03o' "$FLIP_VAL")" | dd of="${ARTIFACTS_DIR}/tampered-ct.dump.enc" bs=1 seek="$TAMPER_OFFSET" conv=notrunc status=none
-chmod 0600 "${ARTIFACTS_DIR}/tampered-ct.dump.enc"
-RECALC_SHA="$(sha256sum "${ARTIFACTS_DIR}/tampered-ct.dump.enc" | awk '{print $1}')"
-printf '%s  tampered-ct.dump.enc\n' "$RECALC_SHA" > "${ARTIFACTS_DIR}/tampered-ct.dump.enc.sha256"
-chmod 0600 "${ARTIFACTS_DIR}/tampered-ct.dump.enc.sha256"
+# 6a. CRY-01 / FINDING-002: altera 1 byte do ciphertext E recalcula o sidecar SHA-256
+#     INTEGRALMENTE dentro do container $PG_IMAGE (preservando 0600 sem leitura pelo host,
+#     compatível com Docker rootful no CI ubuntu-24.04).
+artifacts_exec '
+  cp /artifacts/rewit-drill.dump.enc /artifacts/tampered-ct.dump.enc
+  tamper_size="$(stat -c "%s" /artifacts/tampered-ct.dump.enc)"
+  tamper_offset=$((tamper_size - 8))
+  orig_byte_hex="$(od -An -tx1 -j "$tamper_offset" -N 1 /artifacts/tampered-ct.dump.enc | tr -d " \n")"
+  flip_val=$(( 16#${orig_byte_hex} ^ 0xFF ))
+  builtin printf -v flip_oct "\\\\0%03o" "$flip_val"
+  builtin printf "%b" "$flip_oct" \
+    | dd of=/artifacts/tampered-ct.dump.enc bs=1 seek="$tamper_offset" conv=notrunc status=none
+  chmod 0600 /artifacts/tampered-ct.dump.enc
+  recalc_sha="$(sha256sum /artifacts/tampered-ct.dump.enc | awk "{print \$1}")"
+  printf "%s  tampered-ct.dump.enc\n" "$recalc_sha" > /artifacts/tampered-ct.dump.enc.sha256
+  chmod 0600 /artifacts/tampered-ct.dump.enc.sha256
+  [[ "$(stat -c "%a" /artifacts/tampered-ct.dump.enc)" == "600" && "$(stat -c "%a" /artifacts/tampered-ct.dump.enc.sha256)" == "600" ]]
+'
 
 CRY_TAMPER_WITH_SHA_LOG="${WORK}/cry-tamper-with-sha.log"
 rc=0
@@ -823,7 +1040,7 @@ run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
     --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY \
   >"$CRY_TAMPER_WITH_SHA_LOG" 2>&1 || rc=$?
 if (( rc == 4 )) && grep -q 'autenticação criptográfica (HMAC-SHA256 divergente' "$CRY_TAMPER_WITH_SHA_LOG" && ! grep -q 'pg_restore' "$CRY_TAMPER_WITH_SHA_LOG"; then
-  pass "CRY-01: ciphertext adulterado + sidecar SHA-256 recalculado rejeitado via HMAC-SHA256 antes de descriptografar (exit=4)"
+  pass "CRY-01/FINDING-002: ciphertext adulterado + sidecar SHA-256 recalculado (manipulado in-container 0600) rejeitado via HMAC-SHA256 antes de descriptografar (exit=4)"
 else
   cat "$CRY_TAMPER_WITH_SHA_LOG" >&2
   fail "CRY-01: ciphertext adulterado + sidecar recalculado deveria falhar por HMAC-SHA256 com exit=4 (obtido=${rc})"
@@ -847,9 +1064,11 @@ else
   fail "CRY-01: ciphertext adulterado sem sidecar deveria falhar por HMAC-SHA256 com exit=4 (obtido=${rc})"
 fi
 
-# 6b. CRY-01: adulteração de metadado autenticado (`source_db`) — preserva comprimento exato para testar HMAC
-LC_ALL=C sed "s/^source_db=${SRC_DB}$/source_db=rewit_drill_bad/" "${ARTIFACTS_DIR}/rewit-drill.dump.enc" > "${ARTIFACTS_DIR}/tampered-meta.dump.enc"
-chmod 0600 "${ARTIFACTS_DIR}/tampered-meta.dump.enc"
+# 6b. CRY-01 / FINDING-002: adulteração de metadado autenticado (`source_db`) in-container (0600)
+artifacts_exec "
+  LC_ALL=C sed 's/^source_db=${SRC_DB}\$/source_db=rewit_drill_bad/' /artifacts/rewit-drill.dump.enc > /artifacts/tampered-meta.dump.enc
+  chmod 0600 /artifacts/tampered-meta.dump.enc
+"
 CRY_META_LOG="${WORK}/cry-tamper-meta.log"
 rc=0
 PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
@@ -867,8 +1086,10 @@ else
 fi
 
 # 6c. CRY-01: formato criptografado legado sem autenticação (`Salted__`) rejeitado por padrão
-printf 'Salted__12345678legacyunauthenticatedciphertext' > "${ARTIFACTS_DIR}/legacy-salted.dump.enc"
-chmod 0600 "${ARTIFACTS_DIR}/legacy-salted.dump.enc"
+artifacts_exec '
+  printf "Salted__12345678legacyunauthenticatedciphertext" > /artifacts/legacy-salted.dump.enc
+  chmod 0600 /artifacts/legacy-salted.dump.enc
+'
 LEGACY_LOG="${WORK}/cry-legacy.log"
 rc=0
 PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
@@ -885,7 +1106,7 @@ else
   fail "CRY-01: formato legado deveria ser rejeitado com exit=4 (obtido=${rc})"
 fi
 
-# 6d. Sidecar SHA-256 inválido, frase-chave errada e artefato truncado
+# 6d. Sidecar SHA-256 inválido, frase-chave errada, truncamento e anexação indevida (in-container 0600)
 rc=0
 PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
 run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
@@ -915,20 +1136,152 @@ else
   fail "frase-chave incorreta deveria retornar exit=4 (obtido=${rc})"
 fi
 
-head -c 512 "${ARTIFACTS_DIR}/rewit-drill.dump.enc" > "${ARTIFACTS_DIR}/truncated-env.dump.enc"
-chmod 0600 "${ARTIFACTS_DIR}/truncated-env.dump.enc"
-rc=0
+artifacts_exec '
+  head -c 512 /artifacts/rewit-drill.dump.enc > /artifacts/truncated-env.dump.enc
+  chmod 0600 /artifacts/truncated-env.dump.enc
+  cp /artifacts/rewit-drill.dump.enc /artifacts/extended-env.dump.enc
+  printf "X" >> /artifacts/extended-env.dump.enc
+  chmod 0600 /artifacts/extended-env.dump.enc
+'
+rc_trunc=0
 PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
 run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
   /opt/rewit/deploy/pg-logical-restore.sh \
     --host rewit-pg-dst --dbname "$DST_DB" --confirm-target-dbname "$DST_DB" \
     --user "$MIG_USER" --sslrootcert /certs/ca.crt \
     --input /artifacts/truncated-env.dump.enc \
-    --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc=$?
-if (( rc == 4 )); then
-  pass "envelope autenticado truncado rejeitado antes de tocar no destino (exit=4)"
+    --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc_trunc=$?
+rc_ext=0
+PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
+  /opt/rewit/deploy/pg-logical-restore.sh \
+    --host rewit-pg-dst --dbname "$DST_DB" --confirm-target-dbname "$DST_DB" \
+    --user "$MIG_USER" --sslrootcert /certs/ca.crt \
+    --input /artifacts/extended-env.dump.enc \
+    --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc_ext=$?
+if (( rc_trunc == 4 && rc_ext == 4 )); then
+  pass "envelope autenticado truncado ou com conteúdo extra anexado rejeitado antes de tocar no destino (exit=4/4)"
 else
-  fail "envelope truncado deveria retornar exit=4 (obtido=${rc})"
+  fail "truncamento/extensão de envelope deveriam retornar exit=4 (trunc=${rc_trunc}, ext=${rc_ext})"
+fi
+
+# 6d-kdf. Regressão FINDING-004: kdf_iter extremo, inválido, ausente ou duplicado rejeitado
+#         IMEDIATAMENTE antes de executar PBKDF2 (comprovado via sentinel no binário openssl)
+KDF_GUARD_LOG="${WORK}/cry-kdf-guard.log"
+if PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+   "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
+     -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY \
+     -v "${SCRIPTS_STAGE}:/opt/rewit/deploy:${MOUNT_RO}" \
+     -v "${CERT_DIR}:/certs:${MOUNT_RO}" \
+     -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RO}" \
+     "$PG_IMAGE" \
+     bash -euo pipefail -c '
+       work="$(mktemp -d)"; trap "rm -rf \"$work\"" EXIT
+       sentinel_bin="$work/sentinel-bin"
+       mkdir -p "$sentinel_bin"
+       cat > "$sentinel_bin/openssl" <<EOF
+#!/usr/bin/env bash
+touch "$work/openssl-called"
+exit 99
+EOF
+       chmod 0755 "$sentinel_bin/openssl"
+
+       run_kdf_case() {
+         local label="$1" file="$2"
+         rm -f "$work/openssl-called"
+         local rc=0
+         PATH="$sentinel_bin:$PATH" /opt/rewit/deploy/pg-logical-restore.sh \
+           --host rewit-pg-dst --dbname "'"$DST_DB"'" --confirm-target-dbname "'"$DST_DB"'" \
+           --user "'"$MIG_USER"'" --sslrootcert /certs/ca.crt \
+           --input "$file" --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc=$?
+         if (( rc != 4 )); then
+           echo "FALHA kdf_case=$label esperado exit=4 obtido=$rc" >&2
+           exit 1
+         fi
+         if [[ -e "$work/openssl-called" ]]; then
+           echo "FALHA kdf_case=$label invocou openssl/PBKDF2 antes de rejeitar kdf_iter!" >&2
+           exit 1
+         fi
+       }
+
+       for bad_val in "999999999" "18446744073709551616" "599999" "0" "notanumber" "+600000" "0600000"; do
+         LC_ALL=C sed "s/^kdf_iter=600000$/kdf_iter=${bad_val}/" /artifacts/rewit-drill.dump.enc > "$work/bad.enc"
+         chmod 0600 "$work/bad.enc"
+         run_kdf_case "$bad_val" "$work/bad.enc"
+       done
+
+       # Campo kdf_iter ausente
+       LC_ALL=C sed "/^kdf_iter=600000$/d" /artifacts/rewit-drill.dump.enc > "$work/missing.enc"
+       chmod 0600 "$work/missing.enc"
+       run_kdf_case "missing" "$work/missing.enc"
+
+       # Campo kdf_iter duplicado
+       LC_ALL=C sed "s/^kdf_iter=600000$/kdf_iter=600000\nkdf_iter=600000/" /artifacts/rewit-drill.dump.enc > "$work/dup.enc"
+       chmod 0600 "$work/dup.enc"
+       run_kdf_case "duplicate" "$work/dup.enc"
+       echo "OK todos os 9 casos kdf_iter rejeitados sem invocar openssl"
+     ' >"$KDF_GUARD_LOG" 2>&1; then
+  pass "FINDING-004: kdf_iter extremo (999999999, 18446744073709551616), inválido, ausente e duplicado rejeitados com exit=4 sem invocar PBKDF2"
+else
+  cat "$KDF_GUARD_LOG" >&2
+  fail "FINDING-004: rejeição pré-KDF de kdf_iter falhou"
+fi
+
+# 6e-conninfo. Regressão FINDING-003: strings conninfo/URI/espaços/>63B/vazio/divergente em --dbname
+#              rejeitados com exit=2 ANTES de qualquer invocação de psql ou pg_restore (sentinel)
+CONNINFO_GUARD_LOG="${WORK}/rst-conninfo-guard.log"
+if PGPASSWORD="$MIG_PASS" \
+   "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
+     -e PGPASSWORD \
+     -v "${SCRIPTS_STAGE}:/opt/rewit/deploy:${MOUNT_RO}" \
+     -v "${CERT_DIR}:/certs:${MOUNT_RO}" \
+     -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RO}" \
+     "$PG_IMAGE" \
+     bash -euo pipefail -c '
+       work="$(mktemp -d)"; trap "rm -rf \"$work\"" EXIT
+       sentinel_bin="$work/sentinel-bin"
+       mkdir -p "$sentinel_bin"
+       for tool in psql pg_restore; do
+         cat > "$sentinel_bin/$tool" <<EOF
+#!/usr/bin/env bash
+touch "$work/pg-connect-called"
+exit 99
+EOF
+         chmod 0755 "$sentinel_bin/$tool"
+       done
+
+       run_db_case() {
+         local label="$1" db_val="$2" confirm_val="$3"
+         rm -f "$work/pg-connect-called"
+         local rc=0
+         PATH="$sentinel_bin:$PATH" /opt/rewit/deploy/pg-logical-restore.sh \
+           --host rewit-pg-dst --dbname "$db_val" --confirm-target-dbname "$confirm_val" \
+           --user "'"$MIG_USER"'" --sslrootcert /certs/ca.crt \
+           --input /artifacts/rewit-drill.dump.enc >/dev/null 2>&1 || rc=$?
+         if (( rc != 2 )); then
+           echo "FALHA dbname_case=$label esperado exit=2 obtido=$rc" >&2
+           exit 1
+         fi
+         if [[ -e "$work/pg-connect-called" ]]; then
+           echo "FALHA dbname_case=$label executou psql/pg_restore!" >&2
+           exit 1
+         fi
+       }
+
+       long64="$(printf "a%.0s" {1..64})"
+       run_db_case "conninfo_sslmode" "sslmode=disable dbname=rewit_drill_dst" "sslmode=disable dbname=rewit_drill_dst"
+       run_db_case "uri_postgresql" "postgresql://rewit-pg-dst/rewit_drill_dst" "postgresql://rewit-pg-dst/rewit_drill_dst"
+       run_db_case "uri_postgres" "postgres://rewit-pg-dst:5432/rewit_drill_dst?sslmode=disable" "postgres://rewit-pg-dst:5432/rewit_drill_dst?sslmode=disable"
+       run_db_case "extra_params" "rewit_drill_dst host=rogue.example" "rewit_drill_dst host=rogue.example"
+       run_db_case "too_long_64" "$long64" "$long64"
+       run_db_case "empty" "" ""
+       run_db_case "mismatch_confirm" "'"$DST_DB"'" "outro_banco"
+       echo "OK todos os 7 casos dbname/conninfo/URI rejeitados sem conectar"
+     ' >"$CONNINFO_GUARD_LOG" 2>&1; then
+  pass "FINDING-003: conninfo, URIs postgresql:// e postgres://, espaços, >63 bytes, vazio e confirmação divergente rejeitados com exit=2 sem invocar psql/pg_restore"
+else
+  cat "$CONNINFO_GUARD_LOG" >&2
+  fail "FINDING-003: guarda sintática pré-conexão de --dbname falhou"
 fi
 
 # 6e. RST-01: blocklist (`rewit_prod` com/sem --allow-insecure-lab-tls, rewit_dev, rewit_ext, postgres),
@@ -1063,9 +1416,10 @@ fi
 "$RUNTIME" exec "$PG_DST" psql -X -q -v ON_ERROR_STOP=1 -U "$PG_ADMIN_USER" -d rewit_toc_nohist_src \
   -c "COMMENT ON TABLE public.dummy_without_history IS 'mention flyway_schema_history without actual table';" >/dev/null
 
-"$RUNTIME" exec "$PG_DST" pg_dump -U "$PG_ADMIN_USER" -d rewit_toc_empty_src -Fc > "${ARTIFACTS_DIR}/toc-empty.dump"
-"$RUNTIME" exec "$PG_DST" pg_dump -U "$PG_ADMIN_USER" -d rewit_toc_nohist_src -Fc > "${ARTIFACTS_DIR}/toc-nohist.dump"
-chmod 0600 "${ARTIFACTS_DIR}/toc-empty.dump" "${ARTIFACTS_DIR}/toc-nohist.dump"
+"$RUNTIME" exec "$PG_DST" pg_dump -U "$PG_ADMIN_USER" -d rewit_toc_empty_src -Fc \
+  | artifacts_exec_stdin 'cat > /artifacts/toc-empty.dump && chmod 0600 /artifacts/toc-empty.dump'
+"$RUNTIME" exec "$PG_DST" pg_dump -U "$PG_ADMIN_USER" -d rewit_toc_nohist_src -Fc \
+  | artifacts_exec_stdin 'cat > /artifacts/toc-nohist.dump && chmod 0600 /artifacts/toc-nohist.dump'
 
 rc_toc_empty=0
 PGPASSWORD="$MIG_PASS" run_restore_in_pg -e PGPASSWORD "$PG_IMAGE" \
@@ -1220,6 +1574,94 @@ fi
 "$RUNTIME" exec "$PG_DST" psql -X -q -v ON_ERROR_STOP=1 -U "$PG_ADMIN_USER" -d "$DST_DB" \
   -c "DROP DATABASE rewit_race_dst;" >/dev/null
 
+# 6j. Regressão FINDING-005: payload grande (>= 2.5 MiB) no envelope REWIT-PG-BACKUP-V1
+#     comprovando extração eficiente (tail -c +N), HMAC integral e rejeição de truncamento/extensão
+setup_scratch_db "rewit_large_src" "SELECT 1;"
+setup_scratch_db "rewit_large_dst" "SELECT 1;"
+"$RUNTIME" exec "$PG_DST" psql -X -q -v ON_ERROR_STOP=1 -U "$PG_ADMIN_USER" -d rewit_large_src \
+  -c "GRANT CONNECT ON DATABASE rewit_large_src TO ${BACKUP_USER};" \
+  -c "GRANT USAGE ON SCHEMA public TO ${BACKUP_USER};" >/dev/null
+PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
+  /opt/rewit/deploy/pg-logical-restore.sh \
+    --host rewit-pg-dst --dbname rewit_large_src --confirm-target-dbname rewit_large_src \
+    --user "$MIG_USER" --sslrootcert /certs/ca.crt \
+    --input /artifacts/rewit-drill.dump.enc --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null
+
+# Insere ~2.72 MiB de bytes incompressíveis (170.000 digests MD5) e provisiona SELECT para rewit_backup
+PGPASSWORD="$MIG_PASS" "$RUNTIME" run --rm "${COMMON_LABELS[@]}" --network "$NETWORK_NAME" \
+  -e PGPASSWORD -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/certs/ca.crt \
+  -v "${CERT_DIR}:/certs:${MOUNT_RO}" "$PG_IMAGE" \
+  psql -X -q -v ON_ERROR_STOP=1 --no-password -h rewit-pg-dst -p 5432 -U "$MIG_USER" -d rewit_large_src \
+    -c "CREATE TABLE public.drill_large_payload (id INT PRIMARY KEY, payload BYTEA NOT NULL);" \
+    -c "INSERT INTO public.drill_large_payload (id, payload) SELECT 1, decode(string_agg(md5(g::text), ''), 'hex') FROM generate_series(1, 170000) AS g;" \
+    -c "GRANT SELECT ON TABLE public.drill_large_payload TO ${BACKUP_USER};" \
+    -c "GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${BACKUP_USER};" \
+    -c "GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO ${BACKUP_USER};" >/dev/null
+
+LARGE_SRC_META="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d rewit_large_src \
+  -c "SELECT octet_length(payload) || '|' || md5(payload) FROM public.drill_large_payload WHERE id = 1")"
+
+# Backup com --compress 0 para garantir ciphertext > 2.5 MiB
+PGPASSWORD="$BACKUP_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+"$RUNTIME" run --rm "${COMMON_LABELS[@]}" --network "$NETWORK_NAME" \
+  -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY \
+  -v "${SCRIPTS_STAGE}:/opt/rewit/deploy:${MOUNT_RO}" \
+  -v "${CERT_DIR}:/certs:${MOUNT_RO}" \
+  -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RW}" \
+  "$PG_IMAGE" \
+  /opt/rewit/deploy/pg-logical-backup.sh \
+    --host rewit-pg-dst --dbname rewit_large_src --user "$BACKUP_USER" --sslrootcert /certs/ca.crt \
+    --compress 0 --encrypt-passphrase-env REWIT_BACKUP_ENC_KEY \
+    --output /artifacts/rewit-large.dump.enc >/dev/null
+
+LARGE_ENC_BYTES="$(artifacts_exec 'stat -c "%s" /artifacts/rewit-large.dump.enc')"
+LARGE_RESTORE_LOG="${WORK}/restore-large.log"
+rc_large=0
+PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
+  /opt/rewit/deploy/pg-logical-restore.sh \
+    --host rewit-pg-dst --dbname rewit_large_dst --confirm-target-dbname rewit_large_dst \
+    --user "$MIG_USER" --sslrootcert /certs/ca.crt \
+    --input /artifacts/rewit-large.dump.enc --sha256-file /artifacts/rewit-large.dump.enc.sha256 \
+    --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >"$LARGE_RESTORE_LOG" 2>&1 || rc_large=$?
+
+LARGE_DST_META="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d rewit_large_dst \
+  -c "SELECT octet_length(payload) || '|' || md5(payload) FROM public.drill_large_payload WHERE id = 1" 2>/dev/null || echo "missing")"
+
+# Testa truncamento (1 byte a menos) e extensão (1 byte a mais) no payload grande
+artifacts_exec '
+  sz="$(stat -c "%s" /artifacts/rewit-large.dump.enc)"
+  head -c $((sz - 1)) /artifacts/rewit-large.dump.enc > /artifacts/rewit-large-trunc.dump.enc
+  cp /artifacts/rewit-large.dump.enc /artifacts/rewit-large-ext.dump.enc
+  printf "Z" >> /artifacts/rewit-large-ext.dump.enc
+  chmod 0600 /artifacts/rewit-large-trunc.dump.enc /artifacts/rewit-large-ext.dump.enc
+'
+rc_ltrunc=0; rc_lext=0
+PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
+  /opt/rewit/deploy/pg-logical-restore.sh \
+    --host rewit-pg-dst --dbname "$DST_DB" --confirm-target-dbname "$DST_DB" \
+    --user "$MIG_USER" --sslrootcert /certs/ca.crt \
+    --input /artifacts/rewit-large-trunc.dump.enc --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc_ltrunc=$?
+PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
+  /opt/rewit/deploy/pg-logical-restore.sh \
+    --host rewit-pg-dst --dbname "$DST_DB" --confirm-target-dbname "$DST_DB" \
+    --user "$MIG_USER" --sslrootcert /certs/ca.crt \
+    --input /artifacts/rewit-large-ext.dump.enc --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc_lext=$?
+
+if (( rc_large == 0 && LARGE_ENC_BYTES >= 2600000 && rc_ltrunc == 4 && rc_lext == 4 )) && [[ "$LARGE_SRC_META" == "$LARGE_DST_META" ]]; then
+  pass "FINDING-005: backup/restore de payload grande (${LARGE_ENC_BYTES} bytes >= 2.5 MiB) aprovado via tail -c +N com integridade exata e rejeição de truncamento/extensão"
+else
+  cat "$LARGE_RESTORE_LOG" >&2
+  fail "FINDING-005: teste de payload grande falhou (rc=${rc_large}, bytes=${LARGE_ENC_BYTES}, src=${LARGE_SRC_META}, dst=${LARGE_DST_META}, trunc=${rc_ltrunc}, ext=${rc_lext})"
+fi
+artifacts_exec 'rm -f /artifacts/rewit-large*.dump.enc /artifacts/rewit-large*.sha256'
+"$RUNTIME" exec "$PG_DST" psql -X -q -v ON_ERROR_STOP=1 -U "$PG_ADMIN_USER" -d "$DST_DB" \
+  -c "DROP DATABASE rewit_large_src;" \
+  -c "DROP DATABASE rewit_large_dst;" >/dev/null
+
 # Confirma que dst permaneceu 100% vazio após todos os cenários rejeitados
 DST_TABLES_BEFORE="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" -c "SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'spatial_ref_sys'")"
 if [[ "$DST_TABLES_BEFORE" == "0" ]]; then
@@ -1229,31 +1671,59 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 7. Restauração real em dst + coordenação concorrente com RewitMigrationRunner
+# 7. Restauração real em dst + coordenação DETERMINÍSTICA com RewitMigrationRunner
+#    (FINDING-006: protocolo determinístico baseado em pg_locks + evidência real de espera)
 # ------------------------------------------------------------------------------
-echo "== 7. Restauração lógica em dst coordenada com RewitMigrationRunner (mesmo advisory lock)"
+echo "== 7. Restauração lógica em dst coordenada deterministicamente com RewitMigrationRunner (mesmo advisory lock)"
 RESTORE_LOG="${WORK}/restore-dst.log"
 MIG_RACE_LOG="${WORK}/mig-dst-concurrent.log"
+RESTORE_DST_CTR="rewit-${RUN_ID}-restore-dst"
+CONTAINERS+=("$RESTORE_DST_CTR")
 
-# Dispara o restore em dst e, 1s depois, o RewitMigrationRunner no MESMO dst:
-# o runner aguarda o MESMO advisory lock (RWTMIGR1) até o restore liberar e então
-# valida V1–V46 com executadas=0 (sem conflito e sem corrupção)!
+# Inicia pg-logical-restore.sh em container nomeado (não como PID 1, permitindo SIGSTOP/SIGCONT
+# determinístico após aquisição confirmada do advisory lock em pg_locks).
 PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
-run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
-  /opt/rewit/deploy/pg-logical-restore.sh \
-    --host rewit-pg-dst \
-    --port 5432 \
-    --dbname "$DST_DB" \
-    --confirm-target-dbname "$DST_DB" \
-    --user "$MIG_USER" \
-    --sslrootcert /certs/ca.crt \
-    --input /artifacts/rewit-drill.dump.enc \
-    --sha256-file /artifacts/rewit-drill.dump.enc.sha256 \
-    --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY \
-  >"$RESTORE_LOG" 2>&1 &
-PID_RESTORE_DST=$!
+"$RUNTIME" run -d --name "$RESTORE_DST_CTR" "${COMMON_LABELS[@]}" \
+  --network "$NETWORK_NAME" \
+  -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY \
+  -v "${SCRIPTS_STAGE}:/opt/rewit/deploy:${MOUNT_RO}" \
+  -v "${CERT_DIR}:/certs:${MOUNT_RO}" \
+  -v "${ARTIFACTS_DIR}:/artifacts:${MOUNT_RO}" \
+  "$PG_IMAGE" \
+  bash -c '
+    /opt/rewit/deploy/pg-logical-restore.sh \
+      --host rewit-pg-dst \
+      --port 5432 \
+      --dbname "'"$DST_DB"'" \
+      --confirm-target-dbname "'"$DST_DB"'" \
+      --user "'"$MIG_USER"'" \
+      --sslrootcert /certs/ca.crt \
+      --input /artifacts/rewit-drill.dump.enc \
+      --sha256-file /artifacts/rewit-drill.dump.enc.sha256 \
+      --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY
+  ' >/dev/null
 
-sleep 1.2
+# 1. Polling em pg_locks até confirmar que pg-logical-restore.sh adquiriu o lock canônico
+restore_lock_held=0
+for _ in $(seq 1 300); do
+  if "$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+     -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
+     2>/dev/null | grep -qx '1'; then
+    # Pausa os processos do restore enquanto a sessão psql do lock permanece conectada no PostgreSQL
+    "$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
+      for p in /proc/[0-9]*/comm; do
+        pid="${p#/proc/}"; pid="${pid%/comm}"
+        [[ "$pid" == "1" || "$pid" == "$$" ]] && continue
+        kill -STOP "$pid" 2>/dev/null || true
+      done
+    ' >/dev/null 2>&1 || true
+    restore_lock_held=1
+    break
+  fi
+  sleep 0.05
+done
+
+# 2. Dispara RewitMigrationRunner com o lock comprovadamente retido pelo restore
 DATABASE_URL="$DST_JDBC_URL" FLYWAY_DB_USER="$MIG_USER" FLYWAY_DB_PASSWORD="$MIG_PASS" \
 "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
   --network "$NETWORK_NAME" \
@@ -1266,10 +1736,36 @@ DATABASE_URL="$DST_JDBC_URL" FLYWAY_DB_USER="$MIG_USER" FLYWAY_DB_PASSWORD="$MIG
   >"$MIG_RACE_LOG" 2>&1 &
 PID_MIG_DST=$!
 
-RC_RESTORE_DST=0; wait "$PID_RESTORE_DST" || RC_RESTORE_DST=$?
+# 3. Polling limitado até RewitMigrationRunner registrar a espera real pelo advisory lock
+runner_waited_on_lock=0
+runner_premature=0
+for _ in $(seq 1 150); do
+  if grep -q 'Outra instância detém o advisory lock de migrations' "$MIG_RACE_LOG" 2>/dev/null \
+     && grep -q 'aguardando liberação' "$MIG_RACE_LOG" 2>/dev/null; then
+    if grep -q 'executadas=' "$MIG_RACE_LOG" 2>/dev/null; then
+      runner_premature=1
+    fi
+    runner_waited_on_lock=1
+    break
+  fi
+  kill -0 "$PID_MIG_DST" 2>/dev/null || break
+  sleep 0.2
+done
+
+# 4. Retoma os processos do restore para que ele conclua e libere o lock normalmente
+"$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
+  for p in /proc/[0-9]*/comm; do
+    pid="${p#/proc/}"; pid="${pid%/comm}"
+    [[ "$pid" == "1" || "$pid" == "$$" ]] && continue
+    kill -CONT "$pid" 2>/dev/null || true
+  done
+' >/dev/null 2>&1 || true
+
+RC_RESTORE_DST="$("$RUNTIME" wait "$RESTORE_DST_CTR")"
+"$RUNTIME" logs "$RESTORE_DST_CTR" >"$RESTORE_LOG" 2>&1 || true
 RC_MIG_DST=0; wait "$PID_MIG_DST" || RC_MIG_DST=$?
 
-if (( RC_RESTORE_DST == 0 )); then
+if [[ "$RC_RESTORE_DST" == "0" ]]; then
   pass "pg-logical-restore.sh concluiu restauração e verificações pós-restore em dst (exit=0)"
 else
   cat "$RESTORE_LOG" >&2
@@ -1278,11 +1774,18 @@ else
 fi
 assert_no_leak_in_file "logs do pg-logical-restore.sh" "$RESTORE_LOG"
 
-if (( RC_MIG_DST == 0 )) && grep -q 'executadas=0' "$MIG_RACE_LOG" && grep -q 'versaoAtual=46' "$MIG_RACE_LOG" && grep -q 'totalAplicadas=46' "$MIG_RACE_LOG" && grep -q 'rewit_assert_runtime_privileges=OK' "$MIG_RACE_LOG"; then
-  pass "RST-01: RewitMigrationRunner coordenou pelo mesmo advisory lock com restore em dst e validou V1–V46 (executadas=0, OK)"
+if (( restore_lock_held == 1 && runner_waited_on_lock == 1 && runner_premature == 0 && RC_MIG_DST == 0 )) \
+   && grep -q 'Outra instância detém o advisory lock de migrations' "$MIG_RACE_LOG" \
+   && grep -q 'aguardando liberação' "$MIG_RACE_LOG" \
+   && grep -q 'Advisory lock de sessão de migrations adquirido após espera' "$MIG_RACE_LOG" \
+   && grep -q 'executadas=0' "$MIG_RACE_LOG" \
+   && grep -q 'versaoAtual=46' "$MIG_RACE_LOG" \
+   && grep -q 'totalAplicadas=46' "$MIG_RACE_LOG" \
+   && grep -q 'rewit_assert_runtime_privileges=OK' "$MIG_RACE_LOG"; then
+  pass "RST-01/FINDING-006: disputa determinística de advisory lock restore <-> RewitMigrationRunner comprovada (espera registrada, 0 execução prematura, aquisição após liberação, executadas=0, OK)"
 else
   cat "$MIG_RACE_LOG" >&2
-  fail "RST-01: coordenação restore <-> RewitMigrationRunner falhou (exit=${RC_MIG_DST})"
+  fail "RST-01/FINDING-006: coordenação determinística restore <-> RewitMigrationRunner falhou (held=${restore_lock_held}, waited=${runner_waited_on_lock}, premature=${runner_premature}, exit=${RC_MIG_DST})"
 fi
 assert_no_leak_in_file "logs do RewitMigrationRunner em dst" "$MIG_RACE_LOG"
 
