@@ -1672,7 +1672,8 @@ fi
 
 # ------------------------------------------------------------------------------
 # 7. Restauração real em dst + coordenação DETERMINÍSTICA com RewitMigrationRunner
-#    (FINDING-006: protocolo determinístico baseado em pg_locks + evidência real de espera)
+#    (FINDING-006 / FINDING-3A-001: restore fora de PID 1, SIGSTOP/SIGCONT
+#     comprovados via /proc/<pid>/stat + pg_locks e evidência real de espera)
 # ------------------------------------------------------------------------------
 echo "== 7. Restauração lógica em dst coordenada deterministicamente com RewitMigrationRunner (mesmo advisory lock)"
 RESTORE_LOG="${WORK}/restore-dst.log"
@@ -1680,8 +1681,72 @@ MIG_RACE_LOG="${WORK}/mig-dst-concurrent.log"
 RESTORE_DST_CTR="rewit-${RUN_ID}-restore-dst"
 CONTAINERS+=("$RESTORE_DST_CTR")
 
-# Inicia pg-logical-restore.sh em container nomeado (não como PID 1, permitindo SIGSTOP/SIGCONT
-# determinístico após aquisição confirmada do advisory lock em pg_locks).
+stop_restore_processes() {
+  local target_pid="$1"
+  "$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
+    set -eu
+    target_pid="$1"
+    if ! kill -STOP "$target_pid"; then
+      echo "ERRO: falha ao enviar SIGSTOP para RESTORE_PID=${target_pid}." >&2
+      exit 1
+    fi
+    for p in /proc/[0-9]*/stat; do
+      [[ -e "$p" ]] || continue
+      pid="${p#/proc/}"; pid="${pid%/stat}"
+      [[ "$pid" == "1" || "$pid" == "$$" || "$pid" == "$target_pid" ]] && continue
+      if ! kill -STOP "$pid" 2>/dev/null; then
+        if kill -0 "$pid" 2>/dev/null; then
+          echo "ERRO: falha ao enviar SIGSTOP para processo auxiliar pid=${pid}." >&2
+          exit 1
+        fi
+      fi
+    done
+  ' _ "$target_pid"
+}
+
+resume_restore_processes() {
+  local target_pid="${1:-}"
+  local mode="${2:-strict}"
+  local container_running
+  container_running="$("$RUNTIME" inspect -f '{{.State.Running}}' "$RESTORE_DST_CTR" 2>/dev/null || echo "false")"
+  if [[ "$container_running" != "true" ]]; then
+    if [[ "$mode" == "strict" ]]; then
+      echo "ERRO: container ${RESTORE_DST_CTR} não está mais em execução antes do SIGCONT." >&2
+      return 1
+    fi
+    return 0
+  fi
+  "$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
+    set -eu
+    target_pid="$1"
+    mode="$2"
+    for p in /proc/[0-9]*/stat; do
+      [[ -e "$p" ]] || continue
+      pid="${p#/proc/}"; pid="${pid%/stat}"
+      [[ "$pid" == "1" || "$pid" == "$$" ]] && continue
+      if [[ -n "$target_pid" && "$pid" == "$target_pid" ]]; then
+        continue
+      fi
+      if ! kill -CONT "$pid" 2>/dev/null; then
+        if kill -0 "$pid" 2>/dev/null; then
+          echo "ERRO: falha ao enviar SIGCONT para processo auxiliar pid=${pid}." >&2
+          exit 1
+        fi
+      fi
+    done
+    if [[ -n "$target_pid" ]]; then
+      if ! kill -CONT "$target_pid" 2>/dev/null; then
+        if [[ "$mode" == "strict" ]] || kill -0 "$target_pid" 2>/dev/null; then
+          echo "ERRO: falha ao enviar SIGCONT para RESTORE_PID=${target_pid}." >&2
+          exit 1
+        fi
+      fi
+    fi
+  ' _ "$target_pid" "$mode"
+}
+
+# 1. Impede a otimização CMD_NO_FORK do bash -c executando pg-logical-restore.sh em
+#    background, gravando restore_pid=$! (> 1) em /tmp/restore.pid e aguardando wait.
 PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
 "$RUNTIME" run -d --name "$RESTORE_DST_CTR" "${COMMON_LABELS[@]}" \
   --network "$NETWORK_NAME" \
@@ -1700,30 +1765,110 @@ PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
       --sslrootcert /certs/ca.crt \
       --input /artifacts/rewit-drill.dump.enc \
       --sha256-file /artifacts/rewit-drill.dump.enc.sha256 \
-      --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY
+      --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY &
+    restore_pid=$!
+    printf "%s\n" "$restore_pid" > /tmp/restore.pid.tmp
+    mv -f /tmp/restore.pid.tmp /tmp/restore.pid
+    wait "$restore_pid"
   ' >/dev/null
 
-# 1. Polling em pg_locks até confirmar que pg-logical-restore.sh adquiriu o lock canônico
+# 2. Polling limitado até /tmp/restore.pid existir, conter inteiro > 1 (RESTORE_PID)
+#    e /proc/${RESTORE_PID}/cmdline corresponder a /opt/rewit/deploy/pg-logical-restore.sh.
+RESTORE_PID=""
+restore_pid_ready=0
+for _ in $(seq 1 100); do
+  if candidate_pid="$("$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
+    [[ -s /tmp/restore.pid ]] || exit 1
+    pid="$(tr -d "[:space:]" < /tmp/restore.pid)"
+    [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )) || exit 1
+    [[ -r "/proc/${pid}/cmdline" ]] || exit 1
+    tr "\0" "\n" < "/proc/${pid}/cmdline" | grep -qxF "/opt/rewit/deploy/pg-logical-restore.sh" || exit 1
+    printf "%s\n" "$pid"
+  ' 2>/dev/null)"; then
+    if [[ "$candidate_pid" =~ ^[0-9]+$ ]] && (( candidate_pid > 1 )); then
+      RESTORE_PID="$candidate_pid"
+      restore_pid_ready=1
+      break
+    fi
+  fi
+  if [[ "$("$RUNTIME" inspect -f '{{.State.Running}}' "$RESTORE_DST_CTR" 2>/dev/null || echo "false")" != "true" ]]; then
+    break
+  fi
+  sleep 0.1
+done
+
+# 3. Polling em pg_locks até confirmar que pg-logical-restore.sh adquiriu o advisory lock
+#    canônico (COUNT(*) == 1) ANTES de enviar SIGSTOP.
 restore_lock_held=0
-for _ in $(seq 1 300); do
+if (( restore_pid_ready == 1 )); then
+  for _ in $(seq 1 300); do
+    if "$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+       -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
+       2>/dev/null | grep -qx '1'; then
+      restore_lock_held=1
+      break
+    fi
+    if [[ "$("$RUNTIME" inspect -f '{{.State.Running}}' "$RESTORE_DST_CTR" 2>/dev/null || echo "false")" != "true" ]]; then
+      break
+    fi
+    sleep 0.05
+  done
+fi
+
+# 4. Envia SIGSTOP ao RESTORE_PID (> 1) e demais filhos (pid != 1 && pid != $$),
+#    mantendo a sessão psql do advisory lock aberta no PostgreSQL.
+stop_restore_ok=0
+if (( restore_pid_ready == 1 && restore_lock_held == 1 )); then
+  if stop_restore_processes "$RESTORE_PID"; then
+    stop_restore_ok=1
+  fi
+fi
+
+# 5. Confirma por polling limitado que /proc/${RESTORE_PID}/stat está no estado parado 'T'.
+restore_stopped=0
+restore_stop_state="unknown"
+if (( stop_restore_ok == 1 )); then
+  for _ in $(seq 1 50); do
+    if state_probe="$("$RUNTIME" exec "$RESTORE_DST_CTR" awk '{sub(/.*\) /, ""); print $1}' "/proc/${RESTORE_PID}/stat" 2>/dev/null)"; then
+      restore_stop_state="$state_probe"
+      if [[ "$restore_stop_state" == "T" ]]; then
+        restore_stopped=1
+        break
+      fi
+    fi
+    sleep 0.05
+  done
+fi
+
+# 6. Com RESTORE_PID > 1, estado 'T' e pg_locks == 1 confirmados, inicia RewitMigrationRunner.
+lock_confirmed_while_stopped=0
+if (( restore_pid_ready == 1 && restore_lock_held == 1 && restore_stopped == 1 )); then
   if "$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
      -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
      2>/dev/null | grep -qx '1'; then
-    # Pausa os processos do restore enquanto a sessão psql do lock permanece conectada no PostgreSQL
-    "$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
-      for p in /proc/[0-9]*/comm; do
-        pid="${p#/proc/}"; pid="${pid%/comm}"
-        [[ "$pid" == "1" || "$pid" == "$$" ]] && continue
-        kill -STOP "$pid" 2>/dev/null || true
-      done
-    ' >/dev/null 2>&1 || true
-    restore_lock_held=1
-    break
+    lock_confirmed_while_stopped=1
   fi
-  sleep 0.05
-done
+fi
 
-# 2. Dispara RewitMigrationRunner com o lock comprovadamente retido pelo restore
+if (( restore_pid_ready == 0 || restore_lock_held == 0 || stop_restore_ok == 0 || restore_stopped == 0 || lock_confirmed_while_stopped == 0 )); then
+  recovery_resume_rc=0
+  resume_restore_processes "${RESTORE_PID:-}" "cleanup" || recovery_resume_rc=$?
+  rc_wait_abort=0
+  wait_abort_err=0
+  rc_wait_abort="$("$RUNTIME" wait "$RESTORE_DST_CTR" 2>/dev/null)" || wait_abort_err=$?
+  if (( wait_abort_err != 0 )) || [[ -z "$rc_wait_abort" ]]; then
+    rc_wait_abort="wait_failed(${wait_abort_err})"
+  fi
+  if ! "$RUNTIME" logs "$RESTORE_DST_CTR" >"$RESTORE_LOG" 2>&1; then
+    echo "AVISO: não foi possível coletar logs de ${RESTORE_DST_CTR}." >&2
+  fi
+  if [[ -f "$RESTORE_LOG" ]]; then
+    cat "$RESTORE_LOG" >&2
+  fi
+  fail "RST-01/FINDING-3A-001: falha na suspensão determinística de pg-logical-restore.sh antes do runner (pid_ready=${restore_pid_ready}, pid=${RESTORE_PID:-none}, lock_held=${restore_lock_held}, stop_ok=${stop_restore_ok}, stopped=${restore_stopped}, stop_state=${restore_stop_state}, lock_while_stopped=${lock_confirmed_while_stopped}, recovery_resume_rc=${recovery_resume_rc}, restore_exit=${rc_wait_abort})"
+  exit 1
+fi
+
 DATABASE_URL="$DST_JDBC_URL" FLYWAY_DB_USER="$MIG_USER" FLYWAY_DB_PASSWORD="$MIG_PASS" \
 "$RUNTIME" run --rm "${COMMON_LABELS[@]}" \
   --network "$NETWORK_NAME" \
@@ -1736,15 +1881,11 @@ DATABASE_URL="$DST_JDBC_URL" FLYWAY_DB_USER="$MIG_USER" FLYWAY_DB_PASSWORD="$MIG
   >"$MIG_RACE_LOG" 2>&1 &
 PID_MIG_DST=$!
 
-# 3. Polling limitado até RewitMigrationRunner registrar a espera real pelo advisory lock
+# 7. Polling limitado até RewitMigrationRunner registrar que tentou adquirir o lock e aguarda.
 runner_waited_on_lock=0
-runner_premature=0
 for _ in $(seq 1 150); do
   if grep -q 'Outra instância detém o advisory lock de migrations' "$MIG_RACE_LOG" 2>/dev/null \
      && grep -q 'aguardando liberação' "$MIG_RACE_LOG" 2>/dev/null; then
-    if grep -q 'executadas=' "$MIG_RACE_LOG" 2>/dev/null; then
-      runner_premature=1
-    fi
     runner_waited_on_lock=1
     break
   fi
@@ -1752,29 +1893,57 @@ for _ in $(seq 1 150); do
   sleep 0.2
 done
 
-# 4. Retoma os processos do restore para que ele conclua e libere o lock normalmente
-"$RUNTIME" exec "$RESTORE_DST_CTR" bash -c '
-  for p in /proc/[0-9]*/comm; do
-    pid="${p#/proc/}"; pid="${pid%/comm}"
-    [[ "$pid" == "1" || "$pid" == "$$" ]] && continue
-    kill -CONT "$pid" 2>/dev/null || true
-  done
-' >/dev/null 2>&1 || true
+# 8. Antes de SIGCONT, confirma ausência de execução prematura, lock ainda retido
+#    (pg_locks == 1) e RESTORE_PID ainda no estado 'T'.
+runner_premature=0
+if grep -q 'executadas=' "$MIG_RACE_LOG" 2>/dev/null \
+   || grep -q 'Migrations concluídas' "$MIG_RACE_LOG" 2>/dev/null; then
+  runner_premature=1
+fi
 
+lock_before_cont="error"
+if lock_probe="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+   -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
+   2>/dev/null)"; then
+  lock_before_cont="$lock_probe"
+fi
+
+state_before_cont="missing"
+if state_probe="$("$RUNTIME" exec "$RESTORE_DST_CTR" awk '{sub(/.*\) /, ""); print $1}' "/proc/${RESTORE_PID}/stat" 2>/dev/null)"; then
+  state_before_cont="$state_probe"
+fi
+
+# 9. Somente após a confirmação acima (e também em caminho de timeout/falha do polling),
+#    envia SIGCONT ao RESTORE_PID e demais filhos (pid != 1 && pid != $$).
+resume_rc=0
+resume_restore_processes "$RESTORE_PID" "strict" || resume_rc=$?
+
+# 10. Aguarda conclusão de RESTORE_DST_CTR sem suprimir exit code e coleta logs.
 RC_RESTORE_DST="$("$RUNTIME" wait "$RESTORE_DST_CTR")"
-"$RUNTIME" logs "$RESTORE_DST_CTR" >"$RESTORE_LOG" 2>&1 || true
+if ! "$RUNTIME" logs "$RESTORE_DST_CTR" >"$RESTORE_LOG" 2>&1; then
+  fail "falha ao coletar logs de ${RESTORE_DST_CTR}"
+fi
+
+# 11. Aguarda PID_MIG_DST antes de eventuais saídas de erro para não deixar container ativo.
 RC_MIG_DST=0; wait "$PID_MIG_DST" || RC_MIG_DST=$?
 
-if [[ "$RC_RESTORE_DST" == "0" ]]; then
-  pass "pg-logical-restore.sh concluiu restauração e verificações pós-restore em dst (exit=0)"
+if [[ "$RC_RESTORE_DST" == "0" ]] && (( resume_rc == 0 )); then
+  pass "pg-logical-restore.sh concluiu restauração e verificações pós-restore em dst (exit=0, pid=${RESTORE_PID})"
 else
-  cat "$RESTORE_LOG" >&2
-  fail "pg-logical-restore.sh falhou em dst (exit=${RC_RESTORE_DST})"
+  if [[ -f "$RESTORE_LOG" ]]; then
+    cat "$RESTORE_LOG" >&2
+  fi
+  fail "pg-logical-restore.sh falhou em dst (exit=${RC_RESTORE_DST}, resume_rc=${resume_rc}, pid=${RESTORE_PID})"
   exit 1
 fi
 assert_no_leak_in_file "logs do pg-logical-restore.sh" "$RESTORE_LOG"
 
-if (( restore_lock_held == 1 && runner_waited_on_lock == 1 && runner_premature == 0 && RC_MIG_DST == 0 )) \
+# 12. Confirma 0 locks residuais após conclusão e valida coordenação determinística.
+LOCKS_AFTER_OK="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
+
+if (( runner_waited_on_lock == 1 && runner_premature == 0 && RC_MIG_DST == 0 )) \
+   && [[ "$state_before_cont" == "T" && "$lock_before_cont" == "1" ]] \
    && grep -q 'Outra instância detém o advisory lock de migrations' "$MIG_RACE_LOG" \
    && grep -q 'aguardando liberação' "$MIG_RACE_LOG" \
    && grep -q 'Advisory lock de sessão de migrations adquirido após espera' "$MIG_RACE_LOG" \
@@ -1782,19 +1951,19 @@ if (( restore_lock_held == 1 && runner_waited_on_lock == 1 && runner_premature =
    && grep -q 'versaoAtual=46' "$MIG_RACE_LOG" \
    && grep -q 'totalAplicadas=46' "$MIG_RACE_LOG" \
    && grep -q 'rewit_assert_runtime_privileges=OK' "$MIG_RACE_LOG"; then
-  pass "RST-01/FINDING-006: disputa determinística de advisory lock restore <-> RewitMigrationRunner comprovada (espera registrada, 0 execução prematura, aquisição após liberação, executadas=0, OK)"
+  pass "RST-01/FINDING-006: disputa determinística de advisory lock restore <-> RewitMigrationRunner comprovada (pid=${RESTORE_PID}, state=${state_before_cont}, lock_before_cont=${lock_before_cont}, espera registrada, 0 execução prematura, aquisição após liberação, executadas=0, OK)"
 else
-  cat "$MIG_RACE_LOG" >&2
-  fail "RST-01/FINDING-006: coordenação determinística restore <-> RewitMigrationRunner falhou (held=${restore_lock_held}, waited=${runner_waited_on_lock}, premature=${runner_premature}, exit=${RC_MIG_DST})"
+  if [[ -f "$MIG_RACE_LOG" ]]; then
+    cat "$MIG_RACE_LOG" >&2
+  fi
+  fail "RST-01/FINDING-006: coordenação determinística restore <-> RewitMigrationRunner falhou (pid=${RESTORE_PID}, state=${state_before_cont}, lock_before_cont=${lock_before_cont}, waited=${runner_waited_on_lock}, premature=${runner_premature}, exit=${RC_MIG_DST})"
 fi
 assert_no_leak_in_file "logs do RewitMigrationRunner em dst" "$MIG_RACE_LOG"
 
-LOCKS_AFTER_OK="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
 if [[ "$LOCKS_AFTER_OK" == "0" ]]; then
-  pass "RST-01: advisory lock liberado após conclusão com sucesso do restore e runner"
+  pass "RST-01/FINDING-3A-001: advisory lock liberado após conclusão determinística com sucesso do restore e runner (pid=${RESTORE_PID}, state=${state_before_cont}, lock_before_cont=${lock_before_cont}, locks_after=${LOCKS_AFTER_OK})"
 else
-  fail "RST-01: advisory lock permaneceu retido após sucesso (count=${LOCKS_AFTER_OK})"
+  fail "RST-01/FINDING-3A-001: advisory lock permaneceu retido após sucesso (pid=${RESTORE_PID}, state=${state_before_cont}, lock_before_cont=${lock_before_cont}, locks_after=${LOCKS_AFTER_OK})"
 fi
 
 # ------------------------------------------------------------------------------
