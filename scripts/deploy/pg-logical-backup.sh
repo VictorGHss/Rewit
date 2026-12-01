@@ -385,14 +385,18 @@ write_hmac_pads() {
     fi
     ix=$(( bval ^ 0x36 ))
     ox=$(( bval ^ 0x5c ))
-    printf -v ipad_oct '%s\\%03o' "$ipad_oct" "$ix"
-    printf -v opad_oct '%s\\%03o' "$opad_oct" "$ox"
+    builtin printf -v ipad_oct '%s\\0%03o' "$ipad_oct" "$ix"
+    builtin printf -v opad_oct '%s\\0%03o' "$opad_oct" "$ox"
   done
   : > "$ipad_file"
   : > "$opad_file"
   chmod 0600 "$ipad_file" "$opad_file"
-  printf '%b' "$ipad_oct" > "$ipad_file"
-  printf '%b' "$opad_oct" > "$opad_file"
+  builtin printf '%b' "$ipad_oct" > "$ipad_file"
+  builtin printf '%b' "$opad_oct" > "$opad_file"
+  if [[ "$(stat -c '%s' "$ipad_file")" != "64" || "$(stat -c '%s' "$opad_file")" != "64" ]]; then
+    echo "ERRO: falha interna ao materializar pads HMAC-SHA256 de 64 bytes." >&2
+    return 1
+  fi
 }
 
 hmac_sha256_files() {
@@ -590,10 +594,11 @@ publish_atomic_no_clobber() {
     return 1
   fi
 
-  # `ln` invoca link(2) no mesmo filesystem: falha atomicamente (EEXIST) se
-  # outra execução concorrente ou symlink ocupar `target` antes desta chamada.
-  if ! ln "$staged" "$target" 2>/dev/null; then
-    echo "ERRO: falha na publicação atômica sem sobrescrita de ${label} em ${target} (destino já existente, corrida concorrente ou symlink)." >&2
+  # `ln -T --` invoca link(2) no mesmo filesystem sem tratar destino como diretório:
+  # falha atomicamente (EEXIST) se outra execução concorrente, diretório ou symlink
+  # ocupar `target` antes desta chamada.
+  if ! ln -T -- "$staged" "$target" 2>/dev/null; then
+    echo "ERRO: falha na publicação atômica sem sobrescrita de ${label} em ${target} (destino já existente, diretório concorrente, corrida concorrente ou symlink)." >&2
     return 1
   fi
 

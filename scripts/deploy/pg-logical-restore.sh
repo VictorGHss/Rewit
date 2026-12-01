@@ -162,8 +162,26 @@ done
 # ------------------------------------------------------------------------------
 # 1. Validações fail-closed de configuração, alvo bloqueado e confirmação
 # ------------------------------------------------------------------------------
+# Allowlist sintática estrita para identificadores simples de database (FINDING-003):
+# recusa strings conninfo (`=`), URIs (`postgresql://`), espaços, caracteres de
+# controle, valores vazios e nomes > 63 bytes antes de qualquer chamada libpq.
+is_valid_simple_dbname() {
+  local candidate="$1"
+  [[ -n "$candidate" ]] || return 1
+  [[ "$candidate" != *$'\n'* && "$candidate" != *$'\r'* ]] || return 1
+  (
+    LC_ALL=C
+    [[ "$candidate" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]
+  )
+}
+
 if [[ -z "$HOST" || -z "$DBNAME" || -z "$USER_NAME" || -z "$INPUT_FILE" ]]; then
   echo "ERRO: informe --host, --dbname, --confirm-target-dbname, --user e --input." >&2
+  exit 2
+fi
+
+if ! is_valid_simple_dbname "$DBNAME"; then
+  echo "ERRO: nome de database inválido em --dbname: '${DBNAME}' (permitido apenas identificador simples ^[a-z_][a-z0-9_]{0,62}$; conninfo/URI/espaços/controle são proibidos)." >&2
   exit 2
 fi
 
@@ -172,10 +190,18 @@ if [[ -z "$CONFIRM_TARGET_DBNAME" ]]; then
   exit 2
 fi
 
+if ! is_valid_simple_dbname "$CONFIRM_TARGET_DBNAME"; then
+  echo "ERRO: nome de database inválido em --confirm-target-dbname: '${CONFIRM_TARGET_DBNAME}' (permitido apenas identificador simples ^[a-z_][a-z0-9_]{0,62}$)." >&2
+  exit 2
+fi
+
 if [[ "$CONFIRM_TARGET_DBNAME" != "$DBNAME" ]]; then
   echo "ERRO: --confirm-target-dbname ('${CONFIRM_TARGET_DBNAME}') diverge de --dbname ('${DBNAME}'). Restauração recusada." >&2
   exit 2
 fi
+
+# Neutraliza variáveis ambientais libpq que poderiam sobrescrever o alvo
+unset PGDATABASE PGSERVICE PGSERVICEFILE
 
 # Blocklist absoluta de bancos persistentes/produção/reservados (RST-01):
 # jamais liberada por --confirm-target-dbname ou --allow-insecure-lab-tls.
@@ -259,7 +285,7 @@ if [[ -n "$SSLROOTCERT" && ! -r "$SSLROOTCERT" ]]; then
   exit 2
 fi
 
-for dep in pg_restore psql sha256sum stat dd grep awk; do
+for dep in pg_restore psql sha256sum stat tail grep awk; do
   command -v "$dep" >/dev/null 2>&1 || { echo "ERRO: dependência obrigatória ausente: ${dep}" >&2; exit 2; }
 done
 if [[ -n "$DECRYPT_ENV" ]]; then
@@ -347,14 +373,18 @@ write_hmac_pads() {
     fi
     ix=$(( bval ^ 0x36 ))
     ox=$(( bval ^ 0x5c ))
-    printf -v ipad_oct '%s\\%03o' "$ipad_oct" "$ix"
-    printf -v opad_oct '%s\\%03o' "$opad_oct" "$ox"
+    builtin printf -v ipad_oct '%s\\0%03o' "$ipad_oct" "$ix"
+    builtin printf -v opad_oct '%s\\0%03o' "$opad_oct" "$ox"
   done
   : > "$ipad_file"
   : > "$opad_file"
   chmod 0600 "$ipad_file" "$opad_file"
-  printf '%b' "$ipad_oct" > "$ipad_file"
-  printf '%b' "$opad_oct" > "$opad_file"
+  builtin printf '%b' "$ipad_oct" > "$ipad_file"
+  builtin printf '%b' "$opad_oct" > "$opad_file"
+  if [[ "$(stat -c '%s' "$ipad_file")" != "64" || "$(stat -c '%s' "$opad_file")" != "64" ]]; then
+    echo "ERRO: falha interna ao materializar pads HMAC-SHA256 de 64 bytes." >&2
+    return 1
+  fi
 }
 
 hmac_sha256_files() {
@@ -519,8 +549,10 @@ if [[ -n "$DECRYPT_ENV" ]]; then
     echo "ERRO: algoritmo ou versão do envelope não suportados (version=${ENV_FMT_VER}, cipher=${ENV_CIPHER}, kdf=${ENV_KDF}, mac=${ENV_MAC_ALG})." >&2
     exit 4
   fi
-  if ! [[ "$ENV_KDF_ITER" =~ ^[0-9]+$ ]] || (( ENV_KDF_ITER < 600000 )); then
-    echo "ERRO: parâmetro kdf_iter inválido ou abaixo do mínimo seguro (600000): '${ENV_KDF_ITER}'." >&2
+  # Em REWIT-PG-BACKUP-V1, kdf_iter é fixo e literal ('600000') antes de qualquer KDF (FINDING-004):
+  # comparação literal evita DoS pré-autenticação e overflow aritmético em Bash.
+  if [[ "$ENV_KDF_ITER" != "600000" ]]; then
+    echo "ERRO: parâmetro kdf_iter inválido para REWIT-PG-BACKUP-V1 (esperado literal '600000', recebido '${ENV_KDF_ITER}')." >&2
     exit 4
   fi
   if [[ ! "$ENV_KDF_SALT" =~ ^[0-9a-f]{16}$ || ! "$ENV_ENC_SALT" =~ ^[0-9a-f]{16}$ ]]; then
@@ -535,7 +567,7 @@ if [[ -n "$DECRYPT_ENV" ]]; then
     echo "ERRO: metadados obrigatórios (source_db, pg_major, created_utc) ausentes ou inválidos no envelope." >&2
     exit 4
   fi
-  if ! [[ "$ENV_CT_BYTES" =~ ^[0-9]+$ ]] || (( ENV_CT_BYTES <= 0 )); then
+  if ! [[ "$ENV_CT_BYTES" =~ ^[1-9][0-9]{0,17}$ ]]; then
     echo "ERRO: ciphertext_bytes inválido no envelope: '${ENV_CT_BYTES}'." >&2
     exit 4
   fi
@@ -546,13 +578,19 @@ if [[ -n "$DECRYPT_ENV" ]]; then
     exit 4
   fi
 
-  # Extrai ciphertext bruto para verificação HMAC ANTES de qualquer descriptografia
+  # Extrai ciphertext bruto em bloco eficiente (tail -c +N, FINDING-005) ANTES de qualquer descriptografia
   CT_FILE="${WORK_DIR}/ciphertext.bin"
-  dd if="$INPUT_FILE" of="$CT_FILE" bs=1 skip="$HEADER_TOTAL_BYTES" status=none 2>/dev/null || {
+  CT_START_BYTE=$((HEADER_TOTAL_BYTES + 1))
+  if ! tail -c +"${CT_START_BYTE}" "$INPUT_FILE" > "$CT_FILE"; then
     echo "ERRO: falha ao extrair ciphertext do envelope." >&2
     exit 4
-  }
+  fi
   chmod 0600 "$CT_FILE"
+  EXTRACTED_CT_BYTES="$(stat -c '%s' "$CT_FILE")"
+  if [[ "$EXTRACTED_CT_BYTES" != "$ENV_CT_BYTES" ]]; then
+    echo "ERRO: tamanho do ciphertext extraído (${EXTRACTED_CT_BYTES}) diverge do cabeçalho (${ENV_CT_BYTES}) — arquivo truncado ou adulterado." >&2
+    exit 4
+  fi
 
   # Deriva IKM -> ENC_KEY + MAC_KEY independentes com separação de domínio (zero segredo em argv)
   IKM_HEX="$(openssl enc -aes-256-cbc -pbkdf2 -iter "$ENV_KDF_ITER" -md sha256 \

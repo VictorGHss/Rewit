@@ -175,11 +175,11 @@ BEGIN
         END IF;
 
         FOR v_obj IN
-            SELECT c.relname, c.relkind
+            SELECT c.oid, c.relname, c.relkind, pg_catalog.pg_get_userbyid(c.relowner) AS owner_name
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public'
-              AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
               AND NOT EXISTS (
                   SELECT 1
                   FROM pg_catalog.pg_depend dep
@@ -195,7 +195,21 @@ BEGIN
                     EXECUTE format('GRANT SELECT ON TABLE public.%I TO %I', v_obj.relname, v_backup_user);
                 END IF;
             EXCEPTION WHEN insufficient_privilege THEN
-                NULL;
+                -- Não oculta falha de concessão: só prossegue se a role de backup já
+                -- comprovar privilégio SELECT efetivo no objeto; caso contrário falha fail-closed.
+                IF v_obj.relkind = 'S' THEN
+                    IF NOT pg_catalog.has_sequence_privilege(v_backup_user, v_obj.oid, 'SELECT') THEN
+                        RAISE EXCEPTION
+                            'A conta % não possui autoridade para conceder SELECT na sequence preexistente public.% (owner: %), e % não possui SELECT sobre ela. Execute provision-backup-role.sql em mode=privileges conectado como o owner (%) ou conta administrativa autorizada.',
+                            current_user, v_obj.relname, v_obj.owner_name, v_backup_user, v_obj.owner_name;
+                    END IF;
+                ELSE
+                    IF NOT pg_catalog.has_table_privilege(v_backup_user, v_obj.oid, 'SELECT') THEN
+                        RAISE EXCEPTION
+                            'A conta % não possui autoridade para conceder SELECT na relação preexistente public.% (relkind=%, owner: %), e % não possui SELECT sobre ela. Execute provision-backup-role.sql em mode=privileges conectado como o owner (%) ou conta administrativa autorizada.',
+                            current_user, v_obj.relname, v_obj.relkind, v_obj.owner_name, v_backup_user, v_obj.owner_name;
+                    END IF;
+                END IF;
             END;
         END LOOP;
 
@@ -231,6 +245,7 @@ DECLARE
     v_public_oid OID;
     v_has_table_defacl BOOLEAN := FALSE;
     v_has_seq_defacl BOOLEAN := FALSE;
+    v_unreadable_objs TEXT;
 BEGIN
     SELECT r.oid, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication,
            r.rolbypassrls, r.rolcanlogin, r.rolinherit
@@ -326,6 +341,34 @@ BEGIN
         IF NOT v_has_table_defacl OR NOT v_has_seq_defacl THEN
             RAISE EXCEPTION 'DEFAULT PRIVILEGES de SELECT para % sobre objetos futuros de % em public não foram confirmados (tables=%, sequences=%).',
                 v_backup_user, v_migrator_user, v_has_table_defacl, v_has_seq_defacl;
+        END IF;
+
+        -- Auditoria explícita de todas as tabelas, views, matviews, foreign tables e
+        -- sequences preexistentes em public fora dos objetos internos de extensões.
+        SELECT string_agg(
+            format('public.%s(%s, owner=%s)', c.relname, c.relkind, pg_catalog.pg_get_userbyid(c.relowner)),
+            ', ' ORDER BY c.relname
+        )
+        INTO v_unreadable_objs
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          AND NOT EXISTS (
+              SELECT 1
+              FROM pg_catalog.pg_depend dep
+              WHERE dep.classid = 'pg_catalog.pg_class'::regclass
+                AND dep.objid = c.oid
+                AND dep.deptype = 'e'
+          )
+          AND (
+              (c.relkind = 'S' AND NOT pg_catalog.has_sequence_privilege(v_backup_user, c.oid, 'SELECT'))
+              OR (c.relkind <> 'S' AND NOT pg_catalog.has_table_privilege(v_backup_user, c.oid, 'SELECT'))
+          );
+
+        IF v_unreadable_objs IS NOT NULL THEN
+            RAISE EXCEPTION 'Role de backup % permanece sem privilégio SELECT em objeto(s) preexistente(s) de public: %',
+                v_backup_user, v_unreadable_objs;
         END IF;
     END IF;
 
