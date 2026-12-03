@@ -1495,43 +1495,94 @@ fi
 # 6i. RST-01: Concorrência e advisory lock compartilhado com RewitMigrationRunner (5933303725002543665)
 # 6i-1: Sessão externa detém o lock canônico -> pg-logical-restore.sh expira com exit=5 (LOCK_TIMEOUT)
 HOLDER_CTR="rewit-${RUN_ID}-lock-holder"
+HOLDER_APP_NAME="rewit-lock-holder-${RUN_ID}"
 CONTAINERS+=("$HOLDER_CTR")
 PGPASSWORD="$MIG_PASS" "$RUNTIME" run -d --name "$HOLDER_CTR" "${COMMON_LABELS[@]}" --network "$NETWORK_NAME" \
-  -e PGPASSWORD -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/certs/ca.crt \
+  -e PGPASSWORD -e "PGAPPNAME=${HOLDER_APP_NAME}" -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/certs/ca.crt \
   -v "${CERT_DIR}:/certs:${MOUNT_RO}" "$PG_IMAGE" \
   psql -X -q -v ON_ERROR_STOP=1 --no-password -h rewit-pg-dst -p 5432 -U "$MIG_USER" -d "$DST_DB" \
-    -c "SELECT pg_catalog.pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_KEY}); SELECT pg_sleep(15);" >/dev/null
+    -c "SELECT pg_catalog.pg_advisory_lock(${MIGRATION_ADVISORY_LOCK_KEY}); SELECT pg_sleep(60);" >/dev/null
 
-# Aguarda lock efetivamente aparecer em pg_locks
+# Aguarda lock efetivamente aparecer em pg_locks e identifica o PID exato do backend do HOLDER_CTR
 lock_seen=0
-for _ in $(seq 1 20); do
-  if "$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-     -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" | grep -qx '1'; then
-    lock_seen=1
-    break
+HOLDER_BACKEND_PID=""
+for _ in $(seq 1 40); do
+  if holder_pid_probe="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+     -c "SELECT a.pid
+         FROM pg_catalog.pg_locks l
+         JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+         WHERE l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+           AND l.locktype = 'advisory'
+           AND l.granted
+           AND ((l.classid::bigint << 32) | l.objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}
+           AND a.datname = current_database()
+           AND a.application_name = '${HOLDER_APP_NAME}'
+         LIMIT 1" 2>/dev/null)"; then
+    holder_pid_probe="${holder_pid_probe//[[:space:]]/}"
+    if [[ "$holder_pid_probe" =~ ^[0-9]+$ ]] && (( holder_pid_probe > 0 )); then
+      HOLDER_BACKEND_PID="$holder_pid_probe"
+      lock_seen=1
+      break
+    fi
   fi
   sleep 0.25
 done
 
-rc_lock_to=0
-PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
-run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
-  /opt/rewit/deploy/pg-logical-restore.sh \
-    --host rewit-pg-dst --dbname "$DST_DB" --confirm-target-dbname "$DST_DB" \
-    --user "$MIG_USER" --sslrootcert /certs/ca.crt \
-    --lock-timeout-seconds 2 \
-    --input /artifacts/rewit-drill.dump.enc --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc_lock_to=$?
-"$RUNTIME" rm -f "$HOLDER_CTR" >/dev/null 2>&1 || true
+rc_lock_to="not_run"
+holder_term_res="not_run"
+holder_stat_after="unknown"
+holder_locks_after="unknown"
+holder_released=0
+if (( lock_seen == 1 )) && [[ "$HOLDER_BACKEND_PID" =~ ^[0-9]+$ ]] && (( HOLDER_BACKEND_PID > 0 )); then
+  rc_lock_to=0
+  PGPASSWORD="$MIG_PASS" REWIT_BACKUP_ENC_KEY="$ENC_PASSPHRASE" \
+  run_restore_in_pg -e PGPASSWORD -e REWIT_BACKUP_ENC_KEY "$PG_IMAGE" \
+    /opt/rewit/deploy/pg-logical-restore.sh \
+      --host rewit-pg-dst --dbname "$DST_DB" --confirm-target-dbname "$DST_DB" \
+      --user "$MIG_USER" --sslrootcert /certs/ca.crt \
+      --lock-timeout-seconds 2 \
+      --input /artifacts/rewit-drill.dump.enc --decrypt-passphrase-env REWIT_BACKUP_ENC_KEY >/dev/null 2>&1 || rc_lock_to=$?
 
-if (( lock_seen == 1 && rc_lock_to == 5 )); then
-  pass "RST-01: advisory lock canônico (RWTMIGR1) bloqueia restore concorrente com timeout determinístico (exit=5)"
+  # Encerra exclusivamente o backend identificado do HOLDER_CTR antes de remover o container cliente
+  holder_term_res="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+    -c "SELECT pg_catalog.pg_terminate_backend(pid)
+        FROM pg_catalog.pg_stat_activity
+        WHERE pid = ${HOLDER_BACKEND_PID}
+          AND datname = current_database()
+          AND application_name = '${HOLDER_APP_NAME}'" 2>/dev/null || echo "error")"
+  holder_term_res="${holder_term_res//[[:space:]]/}"
+  [[ -n "$holder_term_res" ]] || holder_term_res="none"
+
+  for _ in $(seq 1 100); do
+    if holder_cleanup_probe="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
+      -c "SELECT (SELECT COUNT(*) FROM pg_catalog.pg_stat_activity WHERE pid = ${HOLDER_BACKEND_PID}) || '|' || (SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY})" 2>/dev/null)"; then
+      holder_cleanup_probe="${holder_cleanup_probe//[[:space:]]/}"
+      holder_stat_after="${holder_cleanup_probe%%|*}"
+      holder_locks_after="${holder_cleanup_probe#*|}"
+      if [[ "$holder_stat_after" == "0" && "$holder_locks_after" == "0" ]]; then
+        holder_released=1
+        break
+      fi
+    fi
+    sleep 0.1
+  done
+
+  if (( holder_released == 1 )); then
+    "$RUNTIME" rm -f "$HOLDER_CTR" >/dev/null 2>&1 || true
+  fi
 else
-  fail "RST-01: timeout de advisory lock falhou (lock_seen=${lock_seen}, rc=${rc_lock_to})"
+  "$RUNTIME" rm -f "$HOLDER_CTR" >/dev/null 2>&1 || true
+fi
+
+if (( lock_seen == 1 )) && [[ "$rc_lock_to" == "5" && "$holder_term_res" == "t" ]] && (( holder_released == 1 )); then
+  pass "RST-01: advisory lock canônico (RWTMIGR1) bloqueia restore concorrente com timeout determinístico (exit=5, holder_pid=${HOLDER_BACKEND_PID}, pg_terminate_backend=${holder_term_res}, stat_activity=${holder_stat_after}, locks=${holder_locks_after})"
+else
+  fail "RST-01: timeout/encerramento de advisory lock falhou (lock_seen=${lock_seen}, rc=${rc_lock_to}, holder_pid=${HOLDER_BACKEND_PID:-none}, pg_terminate_backend=${holder_term_res}, stat_activity=${holder_stat_after}, locks=${holder_locks_after})"
 fi
 
 # 6i-2: Confirma que lock está 100% livre após falha/timeout
 LOCKS_AFTER_FAIL="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
+  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
 if [[ "$LOCKS_AFTER_FAIL" == "0" ]]; then
   pass "RST-01: advisory lock confirmado liberado após falha/timeout"
 else
@@ -1564,7 +1615,7 @@ PID_R2=$!
 RC_R1=0; wait "$PID_R1" || RC_R1=$?
 RC_R2=0; wait "$PID_R2" || RC_R2=$?
 LOCKS_RACE_AFTER="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d rewit_race_dst \
-  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
+  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
 if (( (RC_R1 == 0 && (RC_R2 == 3 || RC_R2 == 5)) || ((RC_R1 == 3 || RC_R1 == 5) && RC_R2 == 0) )) && [[ "$LOCKS_RACE_AFTER" == "0" ]]; then
   pass "RST-01: 2 restores concorrentes serializados pelo advisory lock — 1 venceu e 1 falhou fail-closed (rc=${RC_R1}/${RC_R2}, locks=${LOCKS_RACE_AFTER})"
 else
@@ -1803,7 +1854,7 @@ restore_lock_held=0
 if (( restore_pid_ready == 1 )); then
   for _ in $(seq 1 300); do
     if "$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-       -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
+       -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
        2>/dev/null | grep -qx '1'; then
       restore_lock_held=1
       break
@@ -1844,7 +1895,7 @@ fi
 lock_confirmed_while_stopped=0
 if (( restore_pid_ready == 1 && restore_lock_held == 1 && restore_stopped == 1 )); then
   if "$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-     -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
+     -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
      2>/dev/null | grep -qx '1'; then
     lock_confirmed_while_stopped=1
   fi
@@ -1903,7 +1954,7 @@ fi
 
 lock_before_cont="error"
 if lock_probe="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-   -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
+   -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND granted AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}" \
    2>/dev/null)"; then
   lock_before_cont="$lock_probe"
 fi
@@ -1940,7 +1991,7 @@ assert_no_leak_in_file "logs do pg-logical-restore.sh" "$RESTORE_LOG"
 
 # 12. Confirma 0 locks residuais após conclusão e valida coordenação determinística.
 LOCKS_AFTER_OK="$("$RUNTIME" exec "$PG_DST" psql -X -q -At -U "$PG_ADMIN_USER" -d "$DST_DB" \
-  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
+  -c "SELECT COUNT(*) FROM pg_catalog.pg_locks WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) AND locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = ${MIGRATION_ADVISORY_LOCK_KEY}")"
 
 if (( runner_waited_on_lock == 1 && runner_premature == 0 && RC_MIG_DST == 0 )) \
    && [[ "$state_before_cont" == "T" && "$lock_before_cont" == "1" ]] \
