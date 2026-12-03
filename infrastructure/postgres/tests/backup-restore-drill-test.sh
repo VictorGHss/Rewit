@@ -252,7 +252,9 @@ else
     JAR_PATH="$existing_jar"
     pass "reutilizando JAR já empacotado (${JAR_PATH})"
   else
-    if (cd "${REPO_ROOT}/backend" && ./mvnw -B -ntp -DskipTests package >/dev/null); then
+    mvn_pkg_log="${WORK}/mvnw-package.log"
+    mvn_pkg_rc=0
+    if (cd "${REPO_ROOT}/backend" && MVNW_VERBOSE=true ./mvnw -B -ntp -DskipTests package >"$mvn_pkg_log" 2>&1); then
       JAR_PATH="$(find "${REPO_ROOT}/backend/target" -maxdepth 1 -type f -name 'rewit-backend-*.jar' ! -name '*.original' | head -n1)"
       if [[ -n "$JAR_PATH" && -f "$JAR_PATH" ]]; then
         pass "JAR do backend empacotado via Maven Wrapper (${JAR_PATH})"
@@ -261,7 +263,10 @@ else
         exit 1
       fi
     else
-      fail "falha ao empacotar backend via ./mvnw -B -ntp -DskipTests package"
+      mvn_pkg_rc=$?
+      echo "  [DIAGNÓSTICO] saída do empacotamento Maven (exit=${mvn_pkg_rc}, últimas 80 linhas):" >&2
+      tail -n 80 "$mvn_pkg_log" >&2 || true
+      fail "falha ao empacotar backend via ./mvnw -B -ntp -DskipTests package (exit=${mvn_pkg_rc})"
       exit 1
     fi
   fi

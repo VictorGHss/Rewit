@@ -14,12 +14,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Camada dedicada para o Maven Wrapper e resolução de dependências (aproveitamento de cache)
+# Camada dedicada para o Maven Wrapper e resolução de dependências (aproveitamento de cache).
+# MVNW_VERBOSE=true remove --silent do curl no mvnw para expor o código HTTP/erro real em falhas
+# de download, sem ativar set -x (debug) nem expor credenciais.
 COPY mvnw ./
 COPY .mvn ./.mvn
 COPY pom.xml ./
 RUN chmod +x ./mvnw \
-    && ./mvnw -B -ntp dependency:go-offline
+    && MVNW_VERBOSE=true ./mvnw -B -ntp dependency:go-offline
 
 # Compilação e empacotamento do JAR executável Spring Boot (testes executados na esteira dedicada)
 COPY src ./src

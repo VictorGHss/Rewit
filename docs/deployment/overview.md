@@ -60,7 +60,7 @@ Detalhes em [observability.md](../architecture/observability.md).
   docker build -f infrastructure/docker/backend.Dockerfile -t rewit-backend:local ./backend
   ```
 - **Multi-stage reproduzível (Java 25 LTS)**:
-  - **Builder**: `eclipse-temurin:25-jdk-noble` (digest fixado), compilando exclusivamente via Maven Wrapper (`./mvnw`, Maven `3.9.12`) com camada dedicada de `dependency:go-offline`.
+  - **Builder**: `eclipse-temurin:25-jdk-noble` (digest fixado), compilando exclusivamente via Maven Wrapper (`./mvnw`, Maven `3.9.12` com verificação de integridade `distributionSha256Sum` em `backend/.mvn/wrapper/maven-wrapper.properties`) com camada dedicada `MVNW_VERBOSE=true ./mvnw -B -ntp dependency:go-offline` (expõe erros reais de download/HTTP do `curl` sem ativar `set -x` nem vazar credenciais, preservando build autocontido independente de cache do host).
   - **Runner**: `eclipse-temurin:25-jre-noble` (digest fixado), sem JDK, Maven, fontes ou ferramentas de build.
 - **Execução segura**:
   - Usuário não-root dedicado (`rewit`, UID/GID `10001`), JAR em modo somente leitura (`0444`).
