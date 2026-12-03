@@ -106,12 +106,13 @@ if (( head_set == 0 )) || [[ -z "$expected_head" ]]; then
 fi
 
 emit_outputs() {
-  local b="$1" p="$2" mc="$3" a="$4" m="$5"
+  local b="$1" p="$2" mc="$3" br="$4" a="$5" m="$6"
   if [[ -n "$output_file" ]]; then
     {
       printf 'backend=%s\n' "$b"
       printf 'postgres_provisioning=%s\n' "$p"
       printf 'migration_container=%s\n' "$mc"
+      printf 'backup_restore_drill=%s\n' "$br"
       printf 'admin=%s\n' "$a"
       printf 'mobile=%s\n' "$m"
     } >> "$output_file"
@@ -119,6 +120,7 @@ emit_outputs() {
     printf 'backend=%s\n' "$b"
     printf 'postgres_provisioning=%s\n' "$p"
     printf 'migration_container=%s\n' "$mc"
+    printf 'backup_restore_drill=%s\n' "$br"
     printf 'admin=%s\n' "$a"
     printf 'mobile=%s\n' "$m"
   fi
@@ -128,7 +130,7 @@ emit_outputs() {
 "${SCRIPT_DIR}/verify-head-sha.sh" --expected "$expected_head" >&2
 
 if [[ "$event_name" == "push" ]]; then
-  emit_outputs "true" "true" "true" "true" "true"
+  emit_outputs "true" "true" "true" "true" "true" "true"
   echo "Evento push em main: todos os módulos serão validados." >&2
   exit 0
 fi
@@ -174,6 +176,7 @@ fi
 backend=false
 postgres_provisioning=false
 migration_container=false
+backup_restore_drill=false
 admin=false
 mobile=false
 
@@ -184,6 +187,7 @@ while IFS= read -r -d '' path; do
       backend=true
       postgres_provisioning=true
       migration_container=true
+      backup_restore_drill=true
       admin=true
       mobile=true
       ;;
@@ -191,6 +195,11 @@ while IFS= read -r -d '' path; do
       backend=true
       postgres_provisioning=true
       migration_container=true
+      backup_restore_drill=true
+      ;;
+    scripts/deploy/pg-logical-backup.sh|scripts/deploy/pg-logical-restore.sh)
+      backend=true
+      backup_restore_drill=true
       ;;
     backend/pom.xml|\
     backend/src/main/java/com/rewit/migration/*|\
@@ -201,7 +210,11 @@ while IFS= read -r -d '' path; do
     backend/src/main/java/com/rewit/config/ProductionEnvironmentValidator.java|\
     backend/src/main/resources/application-prod.yml|\
     backend/src/main/resources/META-INF/spring.factories|\
-    backend/src/main/resources/db/migration/*|\
+    backend/src/main/resources/db/migration/*)
+      backend=true
+      migration_container=true
+      backup_restore_drill=true
+      ;;
     infrastructure/docker/backend.Dockerfile|\
     infrastructure/docker/docker-compose.prod.yml|\
     infrastructure/docker/tests/*|\
@@ -221,5 +234,5 @@ while IFS= read -r -d '' path; do
   esac
 done < "$diff_file"
 
-emit_outputs "$backend" "$postgres_provisioning" "$migration_container" "$admin" "$mobile"
-echo "Escopo detectado (merge-base=${merge_base}): backend=${backend}, postgres_provisioning=${postgres_provisioning}, migration_container=${migration_container}, admin=${admin}, mobile=${mobile}" >&2
+emit_outputs "$backend" "$postgres_provisioning" "$migration_container" "$backup_restore_drill" "$admin" "$mobile"
+echo "Escopo detectado (merge-base=${merge_base}): backend=${backend}, postgres_provisioning=${postgres_provisioning}, migration_container=${migration_container}, backup_restore_drill=${backup_restore_drill}, admin=${admin}, mobile=${mobile}" >&2
