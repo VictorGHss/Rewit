@@ -156,7 +156,7 @@ O utilitário [`scripts/task-gate.sh`](../../scripts/task-gate.sh) transforma ve
 - **Git**: **2.36 ou superior** (verificado numericamente via `git --version`).
 - **Python 3**: obrigatório para análise estrutural de diffs, redação de padrões de credenciais, abertura segura por descritor (`O_NOFOLLOW | O_NONBLOCK`, `fstat`/`S_ISREG`) e validação do subconjunto documentado de links Markdown; verificado explicitamente no `PATH` (falha com código `4` quando indisponível).
 - **Utilitários padrão**: `realpath`, `stat`, `id` e `sha256sum`.
-- **Suíte adversarial descartável**: [`scripts/tests/task-gate-test.sh`](../../scripts/tests/task-gate-test.sh) (executa exclusivamente em repositórios temporários em `/tmp`, validando snapshots READ-ONLY antes/depois — incluindo índice Git, `st_mode`, `symbolic-ref HEAD` e metadados do `git-dir` — e snapshot do repositório hospedeiro sem ler conteúdo de arquivos protegidos).
+- **Suíte adversarial descartável**: [`scripts/tests/task-gate-test.sh`](../../scripts/tests/task-gate-test.sh) (executa exclusivamente em repositórios temporários em `/tmp`, isolando o SHA inicial por repositório descartável sem estado global compartilhado e propagando falhas reais de `git worktree add`, validando snapshots READ-ONLY antes/depois — incluindo índice Git, `st_mode`, `symbolic-ref HEAD` e metadados do `git-dir` — e snapshot do repositório hospedeiro sem ler conteúdo de arquivos protegidos).
 
 #### Validação de Arquivos Locais Protegidos na `main`
 Quando a `main` possui modificações locais protegidas unstaged (` M`), um SHA-256 isolado **não** é aceito como prova suficiente: `preflight` (quando `--protected-hash` é informado) e `pre-merge` exigem a combinação explícita de:
