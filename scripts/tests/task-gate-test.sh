@@ -53,16 +53,20 @@ setup_case_env() {
   CASE_WT_BASE="${CASE_HOME}/source/rewit-worktrees"
 
   mkdir -p -- "$CASE_HOME" "$CASE_REPO" "$CASE_WT_BASE"
-  init_disposable_repo "$CASE_REPO"
+  BASE_SHA="$(init_disposable_repo "$CASE_REPO")"
 }
 
+# Inicializa um repositório Git descartável isolado e imprime seu SHA inicial em stdout,
+# sem alterar variáveis globais como BASE_SHA. O 2º argumento opcional fixa o timestamp
+# do commit inicial (útil para testes determinísticos com múltiplos repositórios sem sleep).
 init_disposable_repo() {
   local repo_dir="$1"
-  mkdir -p -- "$repo_dir"
+  local commit_date="${2:-}"
+  mkdir -p -- "$repo_dir" || return 1
 
-  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" init -b main >/dev/null 2>&1
-  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" config user.name "Rewit Gate Test"
-  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" config user.email "rewit-gate-test@example.invalid"
+  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" init -b main >/dev/null 2>&1 || return 1
+  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" config user.name "Rewit Gate Test" || return 1
+  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" config user.email "rewit-gate-test@example.invalid" || return 1
 
   cat > "${repo_dir}/.gitignore" <<'EOF'
 .env
@@ -74,9 +78,9 @@ init_disposable_repo() {
 build/
 EOF
 
-  mkdir -p -- "${repo_dir}/backend/src/main/resources/db/migration"
-  mkdir -p -- "${repo_dir}/backend/src/main/java/com/rewit"
-  mkdir -p -- "${repo_dir}/docs"
+  mkdir -p -- "${repo_dir}/backend/src/main/resources/db/migration" || return 1
+  mkdir -p -- "${repo_dir}/backend/src/main/java/com/rewit" || return 1
+  mkdir -p -- "${repo_dir}/docs" || return 1
 
   printf 'CREATE TABLE places (id BIGINT PRIMARY KEY);\n' \
     > "${repo_dir}/backend/src/main/resources/db/migration/V1__init.sql"
@@ -111,17 +115,44 @@ EOF
   printf 'config3=padrao\n' > "${repo_dir}/config3.txt"
   printf 'APP_ENV=local\n' > "${repo_dir}/.env.example"
 
-  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" add .
-  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" commit -m "chore: commit base descartável" >/dev/null 2>&1
-  BASE_SHA="$(LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" rev-parse HEAD)"
+  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" add . || return 1
+  if [[ -n "$commit_date" ]]; then
+    LC_ALL=C GIT_AUTHOR_DATE="$commit_date" GIT_COMMITTER_DATE="$commit_date" \
+      "$REAL_GIT_BIN" -C "$repo_dir" commit -m "chore: commit base descartável" >/dev/null 2>&1 || return 1
+  else
+    LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" commit -m "chore: commit base descartável" >/dev/null 2>&1 || return 1
+  fi
+  LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" rev-parse HEAD
+}
+
+# Cria worktree vinculada a um repositório explícito e SHA explícito, propagando qualquer
+# falha de `git worktree add` sem imprimir caminho falso em stdout.
+create_task_wt_in() {
+  local repo_dir="$1"
+  local slug="$2"
+  local base="$3"
+  local wt_base="${4:-$CASE_WT_BASE}"
+  local wt_dir="${wt_base}/${slug}"
+  local err_out=""
+
+  if [[ -z "$repo_dir" || -z "$slug" || -z "$base" ]]; then
+    printf 'ERRO interno em create_task_wt_in: argumentos obrigatórios ausentes (repo=%q slug=%q base=%q).\n' \
+      "$repo_dir" "$slug" "$base" >&2
+    return 1
+  fi
+
+  if ! err_out="$(LC_ALL=C "$REAL_GIT_BIN" -C "$repo_dir" worktree add -b "agent/neon/${slug}" "$wt_dir" "$base" 2>&1)"; then
+    printf 'ERRO interno em create_task_wt_in (%s em %s @ %s): %s\n' "$slug" "$repo_dir" "$base" "$err_out" >&2
+    return 1
+  fi
+
+  printf '%s' "$wt_dir"
 }
 
 create_task_wt() {
   local slug="$1"
   local base="${2:-$BASE_SHA}"
-  local wt_dir="${CASE_WT_BASE}/${slug}"
-  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" worktree add -b "agent/neon/${slug}" "$wt_dir" "$base" >/dev/null 2>&1
-  printf '%s' "$wt_dir"
+  create_task_wt_in "$CASE_REPO" "$slug" "$base" "$CASE_WT_BASE"
 }
 
 # Snapshot completo READ-ONLY (F3-R1): inclui hash de índice real via --git-path index,
@@ -406,12 +437,23 @@ run_test() {
 # ==============================================================================
 
 test_s1_blocks_git_env_redirection_config_injection_and_tracing() {
-  # Cria um repositório limpo alternativo e um repo real com falha óbvia (credencial)
+  # Cria um repositório limpo alternativo (com timestamp distinto para garantir SHA diferente)
+  # e um repo real com falha óbvia (credencial), comprovando que o estado de CASE_REPO/BASE_SHA é preservado.
+  local case_base_sha="$BASE_SHA"
   local clean_repo="${CASE_DIR}/repo-limpo-falso"
-  init_disposable_repo "$clean_repo"
+  local clean_base_sha=""
+  clean_base_sha="$(init_disposable_repo "$clean_repo" "2026-01-01T00:00:00Z")"
+  if [[ "$BASE_SHA" != "$case_base_sha" ]]; then
+    printf '  [FALHA] init_disposable_repo em clean_repo alterou BASE_SHA global (%s != %s)\n' "$BASE_SHA" "$case_base_sha" >&2
+    return 1
+  fi
+  if [[ "$clean_base_sha" == "$case_base_sha" ]]; then
+    printf '  [FALHA] clean_repo deveria possuir SHA inicial distinto de CASE_REPO (%s)\n' "$clean_base_sha" >&2
+    return 1
+  fi
 
-  local wt_dir
-  wt_dir="$(create_task_wt "s1-env")"
+  local wt_dir=""
+  wt_dir="$(create_task_wt_in "$CASE_REPO" "s1-env" "$case_base_sha")"
   local fake_aws="AKIA""IOSFODNN7EXAMPLE"
   printf 'aws = "%s"\n' "$fake_aws" > "${wt_dir}/vazamento.txt"
   LC_ALL=C "$REAL_GIT_BIN" -C "$wt_dir" add vazamento.txt
@@ -1205,9 +1247,10 @@ exec "$REAL_GIT" "$@"
 
 test_accented_main_path_with_preflight_and_pre_merge() {
   local accented_repo="${CASE_DIR}/Área de trabalho/Rewit Ação"
-  init_disposable_repo "$accented_repo"
-  local wt_dir="${CASE_WT_BASE}/acento-gate"
-  LC_ALL=C "$REAL_GIT_BIN" -C "$accented_repo" worktree add -b "agent/neon/acento-gate" "$wt_dir" "$BASE_SHA" >/dev/null 2>&1
+  local accented_base_sha=""
+  accented_base_sha="$(init_disposable_repo "$accented_repo")"
+  local wt_dir=""
+  wt_dir="$(create_task_wt_in "$accented_repo" "acento-gate" "$accented_base_sha")"
 
   local acc_secret="CONTEUDO_PROTEGIDO_ACENTO_321"
   printf '%s\n' "$acc_secret" >> "${accented_repo}/config.txt"
@@ -1215,7 +1258,7 @@ test_accented_main_path_with_preflight_and_pre_merge() {
   main_hash="$(LC_ALL=C "$REAL_GIT_BIN" -C "$accented_repo" diff --no-ext-diff --no-color | sha256sum | awk '{print $1}')"
 
   run_gate_full "$wt_dir" "$accented_repo" "$wt_dir" "$PATH" "" \
-    preflight --slug acento-gate --expected-base "$BASE_SHA" \
+    preflight --slug acento-gate --expected-base "$accented_base_sha" \
     --protected-hash "$main_hash" --protected-file config.txt
   assert_rc 0 "preflight com repo principal acentuado deve aprovar (0)"
   assert_not_contains "$LAST_OUT$LAST_ERR" "$acc_secret"
@@ -1228,6 +1271,83 @@ test_accented_main_path_with_preflight_and_pre_merge() {
     pre-merge --slug acento-gate --protected-hash "$main_hash" --protected-file config.txt
   assert_rc 0 "pre-merge com repo principal acentuado deve aprovar (0)"
   assert_not_contains "$LAST_OUT$LAST_ERR" "$acc_secret"
+}
+
+test_disposable_repo_isolation_and_worktree_failure_propagation() {
+  local orig_case_sha="$BASE_SHA"
+  local repo_a="${CASE_DIR}/repo-isolado-a"
+  local repo_b="${CASE_DIR}/repo-isolado-b"
+  local sha_a="" sha_b=""
+
+  # Inicializa dois repositórios descartáveis independentes com timestamps fixos distintos (sem sleep)
+  sha_a="$(init_disposable_repo "$repo_a" "2026-01-01T00:00:00Z")"
+  sha_b="$(init_disposable_repo "$repo_b" "2026-01-02T00:00:00Z")"
+
+  if [[ "$BASE_SHA" != "$orig_case_sha" ]]; then
+    printf '  [FALHA] inicialização de repositórios extras alterou BASE_SHA (%s != %s)\n' "$BASE_SHA" "$orig_case_sha" >&2
+    return 1
+  fi
+  if [[ -z "$sha_a" || -z "$sha_b" || "$sha_a" == "$sha_b" ]]; then
+    printf '  [FALHA] repositórios independentes deveriam gerar SHAs distintos (a=%q b=%q)\n' "$sha_a" "$sha_b" >&2
+    return 1
+  fi
+  if [[ "$sha_a" == "$orig_case_sha" || "$sha_b" == "$orig_case_sha" ]]; then
+    printf '  [FALHA] SHAs dos repositórios extras deveriam diferir de CASE_REPO (case=%q a=%q b=%q)\n' \
+      "$orig_case_sha" "$sha_a" "$sha_b" >&2
+    return 1
+  fi
+
+  local wt_case="" wt_a="" wt_b=""
+  wt_case="$(create_task_wt "iso-case")"
+  wt_a="$(create_task_wt_in "$repo_a" "iso-repo-a" "$sha_a")"
+  wt_b="$(create_task_wt_in "$repo_b" "iso-repo-b" "$sha_b")"
+
+  local pair wt expected_sha expected_repo actual_sha actual_common expected_common
+  for pair in \
+    "${wt_case}|${orig_case_sha}|${CASE_REPO}" \
+    "${wt_a}|${sha_a}|${repo_a}" \
+    "${wt_b}|${sha_b}|${repo_b}"; do
+    IFS='|' read -r wt expected_sha expected_repo <<< "$pair"
+    if [[ ! -d "$wt" || ! -f "${wt}/.git" ]]; then
+      printf '  [FALHA] worktree ausente ou sem vínculo .git: %s\n' "$wt" >&2
+      return 1
+    fi
+    actual_sha="$(LC_ALL=C "$REAL_GIT_BIN" -C "$wt" rev-parse HEAD)"
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+      printf '  [FALHA] HEAD inesperado em %s: esperado=%s obtido=%s\n' "$wt" "$expected_sha" "$actual_sha" >&2
+      return 1
+    fi
+    actual_common="$(realpath -e -- "$(LC_ALL=C "$REAL_GIT_BIN" -C "$wt" rev-parse --path-format=absolute --git-common-dir)")"
+    expected_common="$(realpath -e -- "${expected_repo}/.git")"
+    if [[ "$actual_common" != "$expected_common" ]]; then
+      printf '  [FALHA] worktree %s vinculada ao repositório errado: esperado=%s obtido=%s\n' \
+        "$wt" "$expected_common" "$actual_common" >&2
+      return 1
+    fi
+  done
+
+  # Confirma que falha real ao criar worktree com SHA de outro repositório não é mascarada
+  local bad_wt_out="" bad_wt_err="" bad_rc=0
+  local bad_err_file="${CASE_DIR}/bad-wt.err"
+  set +e
+  bad_wt_out="$(create_task_wt_in "$repo_a" "iso-sha-invalido" "$sha_b" 2>"$bad_err_file")"
+  bad_rc=$?
+  set -e
+  bad_wt_err="$(cat -- "$bad_err_file")"
+
+  if (( bad_rc == 0 )); then
+    printf '  [FALHA] create_task_wt_in deveria falhar ao usar SHA de outro repositório\n' >&2
+    return 1
+  fi
+  if [[ -n "$bad_wt_out" ]]; then
+    printf '  [FALHA] create_task_wt_in não deveria emitir caminho em stdout ao falhar (stdout=%q)\n' "$bad_wt_out" >&2
+    return 1
+  fi
+  assert_contains "$bad_wt_err" "ERRO interno em create_task_wt_in"
+  if [[ -e "${CASE_WT_BASE}/iso-sha-invalido" ]]; then
+    printf '  [FALHA] diretório da worktree inválida não deveria existir\n' >&2
+    return 1
+  fi
 }
 
 # ==============================================================================
@@ -1260,6 +1380,7 @@ run_test "PRE-MERGE (F3-F2): conjunto protegido, identidade, diff.external, coli
 
 run_test "ENV: rejeita Git < 2.36 e ausência de python3 com código contratual 4" test_env_rejects_old_git_and_missing_python
 run_test "PATHS: preflight e pre-merge com worktree principal contendo espaços e acentos" test_accented_main_path_with_preflight_and_pre_merge
+run_test "ISOLATION: repositórios descartáveis isolam SHA inicial e falhas de worktree não são mascaradas" test_disposable_repo_isolation_and_worktree_failure_propagation
 
 HOST_SNAP_AFTER="$(capture_host_snapshot)"
 if [[ "$HOST_SNAP_BEFORE" != "$HOST_SNAP_AFTER" ]]; then
