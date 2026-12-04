@@ -1,0 +1,130 @@
+name: Benchmark de Carga Dedicado (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Perfil de carga a executar (normal, saturation ou stress)'
+        required: true
+        default: 'normal'
+        type: choice
+        options:
+          - normal
+          - saturation
+          - stress
+      dataset:
+        description: 'Tamanho do dataset sintético determinístico'
+        required: true
+        default: 'benchmark'
+        type: choice
+        options:
+          - benchmark
+          - small
+      duration:
+        description: 'Duração do cenário (ou de cada estágio no stress), ex.: 5m, 2m, 60s'
+        required: false
+        default: '5m'
+        type: string
+      max_vus:
+        description: 'Teto de usuários virtuais (VUs) para normal/stress (vazio usa padrão do perfil)'
+        required: false
+        default: ''
+        type: string
+      seed:
+        description: 'Seed inteira determinística do dataset sintético'
+        required: true
+        default: '20260402'
+        type: string
+      enable_media:
+        description: 'Exercitar ciclo de vida de mídia (SeaweedFS + rewit-media-pool)'
+        required: true
+        default: true
+        type: boolean
+      enable_moderation:
+        description: 'Exercitar cenário sintético de moderação (rewit-mod-pool)'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  load-benchmark:
+    name: Benchmark de Carga (${{ inputs.profile }} / ${{ inputs.dataset }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout pelo SHA imutável da ref selecionada
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Confirmar integridade do SHA checked out
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ./scripts/ci/verify-head-sha.sh --expected "$EXPECTED_SHA"
+
+      - name: Executar benchmark descartável em perfil prod real
+        shell: bash
+        env:
+          LOAD_TEST_RUNTIME: docker
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_DATASET: ${{ inputs.dataset }}
+          INPUT_DURATION: ${{ inputs.duration }}
+          INPUT_MAX_VUS: ${{ inputs.max_vus }}
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_MEDIA: ${{ inputs.enable_media }}
+          INPUT_MODERATION: ${{ inputs.enable_moderation }}
+        run: |
+          set -euo pipefail
+          report_dir="${RUNNER_TEMP}/rewit-load-benchmark-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          args=(
+            --profile "$INPUT_PROFILE"
+            --dataset "$INPUT_DATASET"
+            --seed "$INPUT_SEED"
+            --report-dir "$report_dir"
+          )
+          if [[ -n "$INPUT_DURATION" ]]; then
+            args+=(--duration "$INPUT_DURATION")
+          fi
+          if [[ -n "$INPUT_MAX_VUS" ]]; then
+            args+=(--max-vus "$INPUT_MAX_VUS")
+          fi
+          if [[ "$INPUT_MEDIA" == "true" ]]; then
+            args+=(--enable-media)
+          else
+            args+=(--disable-media)
+          fi
+          if [[ "$INPUT_MODERATION" == "true" ]]; then
+            args+=(--enable-moderation)
+          else
+            args+=(--disable-moderation)
+          fi
+
+          ./scripts/load-test.sh "${args[@]}"
+
+          if [[ -f "${report_dir}/report.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "${report_dir}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publicar relatórios auditados do benchmark de carga
+        if: ${{ success() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rewit-load-benchmark-${{ inputs.profile }}-${{ inputs.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/rewit-load-benchmark-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+            ${{ runner.temp }}/rewit-load-benchmark-${{ github.run_id }}-${{ github.run_attempt }}/report.json
+            ${{ runner.temp }}/rewit-load-benchmark-${{ github.run_id }}-${{ github.run_attempt }}/k6-summary.json
+            ${{ runner.temp }}/rewit-load-benchmark-${{ github.run_id }}-${{ github.run_attempt }}/explain-analyze.txt

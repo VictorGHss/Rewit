@@ -25,6 +25,7 @@ jobs:
       postgres_provisioning: ${{ steps.filter.outputs.postgres_provisioning }}
       migration_container: ${{ steps.filter.outputs.migration_container }}
       backup_restore_drill: ${{ steps.filter.outputs.backup_restore_drill }}
+      load_smoke: ${{ steps.filter.outputs.load_smoke }}
       admin: ${{ steps.filter.outputs.admin }}
       mobile: ${{ steps.filter.outputs.mobile }}
     steps:
@@ -85,6 +86,7 @@ jobs:
             scripts/worktree-task.sh \
             scripts/task-gate.sh \
             scripts/test-infra.sh \
+            scripts/load-test.sh \
             scripts/ci/verify-head-sha.sh \
             scripts/ci/detect-changes.sh \
             scripts/ci/validate-pr-commits.sh \
@@ -93,9 +95,11 @@ jobs:
             scripts/tests/test-infra-test.sh \
             scripts/tests/ci-workflow-test.sh \
             scripts/tests/run-predeploy-migrations-test.sh \
+            scripts/tests/load-test-script-test.sh \
             scripts/deploy/run-predeploy-migrations.sh \
             scripts/deploy/pg-logical-backup.sh \
             scripts/deploy/pg-logical-restore.sh \
+            infrastructure/load-tests/telemetry/collect-metrics.sh \
             infrastructure/docker/tests/migration-orchestration-test.sh \
             infrastructure/postgres/tests/provisioning-test.sh \
             infrastructure/postgres/tests/backup-restore-drill-test.sh; do
@@ -104,6 +108,10 @@ jobs:
           done
           sh -n infrastructure/postgres/init/02-create-app-role.sh
           echo "[OK] sh -n infrastructure/postgres/init/02-create-app-role.sh"
+          python3 -m py_compile \
+            infrastructure/load-tests/seed/generate-seed.py \
+            infrastructure/load-tests/telemetry/build-report.py
+          echo "[OK] python3 -m py_compile (seed e relatório de carga)"
 
       - name: Executar ShellCheck nos scripts do repositório
         shell: bash
@@ -118,6 +126,7 @@ jobs:
             scripts/worktree-task.sh \
             scripts/task-gate.sh \
             scripts/test-infra.sh \
+            scripts/load-test.sh \
             scripts/ci/verify-head-sha.sh \
             scripts/ci/detect-changes.sh \
             scripts/ci/validate-pr-commits.sh \
@@ -126,9 +135,11 @@ jobs:
             scripts/tests/test-infra-test.sh \
             scripts/tests/ci-workflow-test.sh \
             scripts/tests/run-predeploy-migrations-test.sh \
+            scripts/tests/load-test-script-test.sh \
             scripts/deploy/run-predeploy-migrations.sh \
             scripts/deploy/pg-logical-backup.sh \
             scripts/deploy/pg-logical-restore.sh \
+            infrastructure/load-tests/telemetry/collect-metrics.sh \
             infrastructure/docker/tests/migration-orchestration-test.sh \
             infrastructure/postgres/init/02-create-app-role.sh \
             infrastructure/postgres/tests/provisioning-test.sh \
@@ -160,6 +171,7 @@ jobs:
           ./scripts/tests/test-infra-test.sh
           ./scripts/tests/ci-workflow-test.sh
           ./scripts/tests/run-predeploy-migrations-test.sh
+          ./scripts/tests/load-test-script-test.sh
 
       - name: Executar gate de governança do PR (task-gate.sh check)
         if: ${{ github.event_name == 'pull_request' }}
@@ -259,14 +271,63 @@ jobs:
           set -euo pipefail
           bash infrastructure/postgres/tests/provisioning-test.sh "$EXPECTED_SHA"
 
+      - name: Construir imagem real do backend (build único compartilhado no job)
+        if: ${{ needs.changes.outputs.migration_container == 'true' || needs.changes.outputs.load_smoke == 'true' }}
+        shell: bash
+        env:
+          CI_BACKEND_IMAGE: rewit-backend:ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          docker build -f infrastructure/docker/backend.Dockerfile -t "$CI_BACKEND_IMAGE" ./backend
+
       - name: Validar container real, concorrência e orquestração pré-deploy (migration-orchestration-test.sh)
         if: ${{ needs.changes.outputs.migration_container == 'true' }}
         shell: bash
         env:
           MIGRATION_ORCH_TEST_RUNTIME: docker
+          MIGRATION_ORCH_TEST_USE_IMAGE: rewit-backend:ci-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           bash infrastructure/docker/tests/migration-orchestration-test.sh
+
+      - name: Executar smoke de carga descartável (Perfil A, reutilizando imagem única)
+        if: ${{ needs.changes.outputs.load_smoke == 'true' }}
+        shell: bash
+        env:
+          LOAD_TEST_RUNTIME: docker
+          CI_BACKEND_IMAGE: rewit-backend:ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          report_dir="${RUNNER_TEMP}/rewit-load-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ./scripts/load-test.sh \
+            --profile smoke \
+            --dataset small \
+            --image "$CI_BACKEND_IMAGE" \
+            --report-dir "$report_dir"
+          if [[ -f "${report_dir}/report.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "${report_dir}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publicar relatórios auditados do smoke de carga
+        if: ${{ needs.changes.outputs.load_smoke == 'true' && success() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rewit-load-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/rewit-load-smoke-${{ github.run_id }}-${{ github.run_attempt }}/report.md
+            ${{ runner.temp }}/rewit-load-smoke-${{ github.run_id }}-${{ github.run_attempt }}/report.json
+            ${{ runner.temp }}/rewit-load-smoke-${{ github.run_id }}-${{ github.run_attempt }}/k6-summary.json
+            ${{ runner.temp }}/rewit-load-smoke-${{ github.run_id }}-${{ github.run_attempt }}/explain-analyze.txt
+
+      - name: Remover imagem backend efêmera do job
+        if: ${{ always() && (needs.changes.outputs.migration_container == 'true' || needs.changes.outputs.load_smoke == 'true') }}
+        shell: bash
+        env:
+          CI_BACKEND_IMAGE: rewit-backend:ci-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker rmi -f "$CI_BACKEND_IMAGE" >/dev/null 2>&1 || true
 
   backup-restore-drill:
     name: Drill de Backup, Restore e PITR
