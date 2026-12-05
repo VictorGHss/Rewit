@@ -30,7 +30,7 @@ infrastructure/load-tests/
 │   ├── collect-metrics.sh                     # Coletor interno (Actuator 8081, PG, Redis TLS, container stats)
 │   └── build-report.py                        # Consolidador de deltas e gerador de report.json e report.md (PT-BR)
 └── k6/
-    ├── helpers/{config,data,metrics,flows}.js # Biblioteca compartilhada de fluxos HTTP e métricas
+    ├── helpers/{config,data,metrics,flows,vu-budget}.js # Biblioteca compartilhada de fluxos HTTP, orçamento de VUs e métricas
     └── scenarios/{smoke,normal,saturation,stress}.js
 scripts/tests/load-test-script-test.sh         # Suíte de regressão (argumentos, blocklist, determinismo, JWT, relatório e k6 inspect)
 .github/workflows/load-benchmark.yml           # Workflow dedicado exclusivamente manual (workflow_dispatch)
@@ -108,6 +108,22 @@ Todas as rotas foram verificadas diretamente nos **35 controllers** reais em `ba
 | **C — `saturation`** | `scenarios/saturation.js` | `small` | Saturação controlada e isolada das 5 ações protegidas (`SEARCH`, `DISCUSSION_CREATION`, `LOGIN`, `REFRESH`, `REGISTRATION`): exige `429 > 0` em todas as 5 ações com `code=RATE_LIMIT_EXCEEDED` e `Retry-After >= 1`, `5xx == 0` e `0` erros de transporte. |
 | **D — `stress`** | `scenarios/stress.js` | `benchmark` | Rampa progressiva em degraus sob demanda para identificar ponto de inflexão de CPU, pools HikariCP, PG e Redis mantendo `5xx == 0` e transporte `== 0`. |
 
+### 5.1 Orçamento Total de VUs (`--max-vus`) nos Perfis `normal` e `stress`
+
+Nos perfis **`normal`** e **`stress`**, o parâmetro `--max-vus` (e a entrada `max_vus` de `.github/workflows/load-benchmark.yml`) define o **limite total agregado de VUs simultâneos do teste inteiro**, somando o cenário principal e todos os cenários auxiliares ativos (calculado por `infrastructure/load-tests/k6/helpers/vu-budget.js` e validado antecipadamente em `scripts/load-test.sh` antes de subir containers):
+
+- **Cenários auxiliares contabilizados**: `auth_normal`/`auth_steady` (`2` VUs), `health_probes` (`1` VU), `media_lifecycle` (`1` VU quando `--enable-media` está ativo) e `moderation_lifecycle` (`1` VU quando `--enable-moderation` está ativo **e** a fila `moderation_queue` do dataset não está vazia). Se a fila de moderação estiver vazia, `moderation_lifecycle` não é criado e seu 1 VU permanece disponível para o cenário principal.
+- **Defaults**: `30` VUs totais no perfil `normal` e `120` VUs totais no perfil `stress` (ambos com mídia e moderação habilitadas por padrão).
+- **Mínimos válidos**: exigem pelo menos `1` VU para `normal_traffic` (`mínimo = auxVus + 1`, ou seja, `4` a `6` VUs) e pelo menos `4` VUs para `stress_ramp` (`mínimo = auxVus + 4`, ou seja, `7` a `9` VUs). Valores abaixo do mínimo são rejeitados em modo fail-closed (`exit 2`) antes da inicialização de containers e também no init do k6.
+- **Rampa progressiva do `stress`**: recebe `rampMaxVus = totalMaxVus - auxVus` e calcula os quatro estágios de subida de forma proporcional (`20%`, `50%`, `80%`, `100%` de `rampMaxVus`, monotônicos e limitados a `[1, rampMaxVus]`), sem pisos absolutos capazes de exceder o teto solicitado.
+
+| Combinação de flags (`media` / `moderation`) | Auxiliares (`auth + health + media + mod`) | `normal` padrão (`--max-vus 30`) | Mínimo `normal` | `stress` padrão (`--max-vus 120`) — estágios `stress_ramp` | Mínimo `stress` |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| `false` / `false` | `3` (`2+1+0+0`) | `27` principal + `3` aux = **30** | `4` | `117` rampa (`23 → 59 → 94 → 117`) + `3` aux = **120** | `7` |
+| `true` / `false` | `4` (`2+1+1+0`) | `26` principal + `4` aux = **30** | `5` | `116` rampa (`23 → 58 → 93 → 116`) + `4` aux = **120** | `8` |
+| `false` / `true` (fila > 0) | `4` (`2+1+0+1`) | `26` principal + `4` aux = **30** | `5` | `116` rampa (`23 → 58 → 93 → 116`) + `4` aux = **120** | `8` |
+| `true` / `true` (fila > 0, padrão) | `5` (`2+1+1+1`) | `25` principal + `5` aux = **30** | `6` | `115` rampa (`23 → 58 → 92 → 115`) + `5` aux = **120** | `9` |
+
 ---
 
 ## 6. Execução Local e em CI
@@ -121,10 +137,10 @@ Todas as rotas foram verificadas diretamente nos **35 controllers** reais em `ba
 # 2. Perfil C (saturação controlada do rate limiter Redis TLS)
 ./scripts/load-test.sh --profile saturation --dataset small --report-dir /tmp/rewit-load-sat
 
-# 3. Perfil B (normal com mídia + moderação — duração customizável)
+# 3. Perfil B (normal com mídia + moderação — teto total efetivo de 30 VUs: 25 principal + 5 auxiliares)
 ./scripts/load-test.sh --profile normal --dataset benchmark --duration 5m --max-vus 30 --report-dir /tmp/rewit-load-normal
 
-# 4. Perfil D (estresse sob demanda)
+# 4. Perfil D (estresse sob demanda — teto total efetivo de 120 VUs: rampa até 115 + 5 auxiliares)
 ./scripts/load-test.sh --profile stress --dataset benchmark --duration 2m --max-vus 120 --report-dir /tmp/rewit-load-stress
 
 # Dica: para múltiplas execuções sem reconstruir a imagem Maven a cada rodada:
@@ -139,9 +155,9 @@ LOAD_TEST_RUNTIME=podman ./scripts/load-test.sh --profile smoke --image rewit-ba
 
 ---
 
-## 7. Baseline Empírica Inicial (Validação em Podman Rootless)
+## 7. Baseline Empírica Inicial (Registro Histórico — Validação em Podman Rootless)
 
-Evidências reais obtidas nesta implementação contra a imagem `infrastructure/docker/backend.Dockerfile` (`prod`), PostgreSQL 18 + PostGIS 3.6 TLS, Redis 8 TLS e SeaweedFS 4.47 HTTPS (ambiente local Linux, Podman rootless, dataset `small`, seed `20260402`):
+Evidências reais históricas obtidas na entrega inicial de `F2-DEPLOY-04.2` (antes do ajuste de orçamento total agregado de VUs da seção 5.1) contra a imagem `infrastructure/docker/backend.Dockerfile` (`prod`), PostgreSQL 18 + PostGIS 3.6 TLS, Redis 8 TLS e SeaweedFS 4.47 HTTPS (ambiente local Linux, Podman rootless, dataset `small`, seed `20260402`):
 
 | Perfil executado | Duração | Requisições | Throughput | p50 / p95 / p99 | Status HTTP (`2xx / 4xx / 429 / 5xx`) | Cobertura de pools HikariCP (`aquisições delta`) | Gate `backend-roadmap.md §11` |
 | :--- | ---: | ---: | ---: | :---: | :---: | :--- | :--- |

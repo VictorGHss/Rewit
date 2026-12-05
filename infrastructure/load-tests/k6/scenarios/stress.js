@@ -5,6 +5,7 @@ import { sleep } from 'k6';
 import exec from 'k6/execution';
 import { DURATION, MAX_VUS, MEDIA_ENABLED, MODERATION_ENABLED } from '../helpers/config.js';
 import { authAccounts, manifest, pickUser } from '../helpers/data.js';
+import { resolveStressBudget } from '../helpers/vu-budget.js';
 import {
   runAuthLogin,
   runAuthRefresh,
@@ -21,10 +22,15 @@ import {
   runWriteReview,
 } from '../helpers/flows.js';
 
-const peakVus = MAX_VUS > 0 ? MAX_VUS : 120;
-const step1 = Math.max(10, Math.round(peakVus * 0.2));
-const step2 = Math.max(20, Math.round(peakVus * 0.5));
-const step3 = Math.max(30, Math.round(peakVus * 0.8));
+const moderationQueueLength = (manifest.moderation_queue || []).length;
+const budget = resolveStressBudget({
+  maxVus: MAX_VUS,
+  mediaEnabled: MEDIA_ENABLED,
+  moderationEnabled: MODERATION_ENABLED,
+  moderationQueueLength,
+});
+const rampMaxVus = budget.rampMaxVus;
+const [step1, step2, step3, step4] = budget.stages;
 const stageDur = DURATION || '2m';
 
 function parseDurationSeconds(raw) {
@@ -43,44 +49,44 @@ const totalRampDur = `${parseDurationSeconds(stageDur) * 4 + 30}s`;
 const scenarios = {
   stress_ramp: {
     executor: 'ramping-vus',
-    startVUs: step1,
+    startVUs: budget.startVUs,
     stages: [
       { duration: stageDur, target: step1 },
       { duration: stageDur, target: step2 },
       { duration: stageDur, target: step3 },
-      { duration: stageDur, target: peakVus },
+      { duration: stageDur, target: step4 },
       { duration: '30s', target: 0 },
     ],
     exec: 'stressMix',
   },
   auth_steady: {
     executor: 'constant-vus',
-    vus: 2,
+    vus: budget.authVus,
     duration: totalRampDur,
     exec: 'authSteady',
   },
   health_probes: {
     executor: 'constant-vus',
-    vus: 1,
+    vus: budget.healthVus,
     duration: totalRampDur,
     exec: 'healthProbes',
   },
 };
 
-if (MEDIA_ENABLED) {
+if (budget.mediaActive) {
   scenarios.media_lifecycle = {
     executor: 'constant-vus',
-    vus: 1,
+    vus: budget.mediaVus,
     duration: totalRampDur,
     exec: 'mediaLifecycle',
   };
 }
 
-if (MODERATION_ENABLED && (manifest.moderation_queue || []).length > 0) {
+if (budget.moderationActive) {
   scenarios.moderation_lifecycle = {
     executor: 'shared-iterations',
-    vus: 1,
-    iterations: manifest.moderation_queue.length,
+    vus: budget.moderationVus,
+    iterations: moderationQueueLength,
     maxDuration: totalRampDur,
     exec: 'moderationLifecycle',
   };
@@ -98,7 +104,7 @@ export const options = {
 export function stressMix() {
   const iter = exec.vu.iterationInScenario;
   const vuIdx = Math.max(0, (exec.vu.idInTest || 1) - 1);
-  const userSlot = vuIdx + iter * peakVus;
+  const userSlot = vuIdx + iter * rampMaxVus;
   const { user, token } = pickUser(userSlot);
   const r = (iter * 17 + vuIdx * 11) % 100;
 

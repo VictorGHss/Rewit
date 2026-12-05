@@ -5,6 +5,7 @@ import { sleep } from 'k6';
 import exec from 'k6/execution';
 import { DURATION, MAX_VUS, MEDIA_ENABLED, MODERATION_ENABLED } from '../helpers/config.js';
 import { authAccounts, manifest, pickUser } from '../helpers/data.js';
+import { resolveNormalBudget } from '../helpers/vu-budget.js';
 import {
   runAuthLogin,
   runAuthRefresh,
@@ -23,7 +24,14 @@ import {
 } from '../helpers/flows.js';
 
 const testDuration = DURATION || '5m';
-const mainVus = MAX_VUS > 0 ? Math.max(4, MAX_VUS - 4) : 26;
+const moderationQueueLength = (manifest.moderation_queue || []).length;
+const budget = resolveNormalBudget({
+  maxVus: MAX_VUS,
+  mediaEnabled: MEDIA_ENABLED,
+  moderationEnabled: MODERATION_ENABLED,
+  moderationQueueLength,
+});
+const mainVus = budget.mainVus;
 
 const scenarios = {
   normal_traffic: {
@@ -34,32 +42,32 @@ const scenarios = {
   },
   auth_normal: {
     executor: 'constant-vus',
-    vus: 2,
+    vus: budget.authVus,
     duration: testDuration,
     exec: 'authNormal',
   },
   health_probes: {
     executor: 'constant-vus',
-    vus: 1,
+    vus: budget.healthVus,
     duration: testDuration,
     exec: 'healthProbes',
   },
 };
 
-if (MEDIA_ENABLED) {
+if (budget.mediaActive) {
   scenarios.media_lifecycle = {
     executor: 'constant-vus',
-    vus: 1,
+    vus: budget.mediaVus,
     duration: testDuration,
     exec: 'mediaLifecycle',
   };
 }
 
-if (MODERATION_ENABLED && (manifest.moderation_queue || []).length > 0) {
+if (budget.moderationActive) {
   scenarios.moderation_lifecycle = {
     executor: 'shared-iterations',
-    vus: 1,
-    iterations: Math.min(manifest.moderation_queue.length, 40),
+    vus: budget.moderationVus,
+    iterations: Math.min(moderationQueueLength, 40),
     maxDuration: testDuration,
     exec: 'moderationLifecycle',
   };
@@ -74,10 +82,10 @@ const thresholds = {
   checks: ['rate==1'],
 };
 
-if (MEDIA_ENABLED) {
+if (budget.mediaActive) {
   thresholds.rewit_media_pool_ops = ['count>0'];
 }
-if (MODERATION_ENABLED && (manifest.moderation_queue || []).length > 0) {
+if (budget.moderationActive) {
   thresholds.rewit_mod_pool_ops = ['count>0'];
 }
 

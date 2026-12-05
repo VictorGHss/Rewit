@@ -61,7 +61,7 @@ Opções:
   --dataset <tamanho>       Dataset sintético: small ou benchmark (padrão depende do perfil).
   --seed <inteiro>          Seed determinística do dataset (padrão: 20260402).
   --duration <duração>      Sobrescreve a duração do cenário k6 (ex.: 45s, 2m, 5m).
-  --max-vus <inteiro>       Sobrescreve o teto de VUs nos perfis normal/stress.
+  --max-vus <inteiro>       Teto total agregado de VUs simultâneos (incluindo cenários auxiliares) nos perfis normal/stress.
   --image <ref>             Reutiliza imagem backend já construída (evita cold build Maven).
   --report-dir <dir>        Diretório de saída dos relatórios (obrigatório fora de repo Git).
   --db-name <nome>          Nome do banco descartável (padrão: rewit_load).
@@ -229,6 +229,31 @@ if [[ -z "$MODERATION_FLAG" ]]; then
     MODERATION_FLAG="true"
   else
     MODERATION_FLAG="false"
+  fi
+fi
+
+# Validação antecipada do orçamento total de VUs (--max-vus) ANTES de iniciar containers.
+# Deve permanecer sincronizada com infrastructure/load-tests/k6/helpers/vu-budget.js.
+if [[ -n "$MAX_VUS_OVERRIDE" && ( "$PROFILE" == "normal" || "$PROFILE" == "stress" ) ]]; then
+  aux_vus=3 # auth (2) + health_probes (1)
+  media_vus=0
+  mod_vus=0
+  if [[ "$MEDIA_FLAG" == "true" ]]; then
+    media_vus=1
+    aux_vus=$(( aux_vus + 1 ))
+  fi
+  if [[ "$MODERATION_FLAG" == "true" ]]; then
+    mod_vus=1
+    aux_vus=$(( aux_vus + 1 ))
+  fi
+  min_main_vus=1
+  if [[ "$PROFILE" == "stress" ]]; then
+    min_main_vus=4
+  fi
+  min_total_vus=$(( aux_vus + min_main_vus ))
+  if (( MAX_VUS_OVERRIDE < min_total_vus )); then
+    echo "ERRO: --max-vus=${MAX_VUS_OVERRIDE} insuficiente para perfil '${PROFILE}': cenários auxiliares habilitados consomem ${aux_vus} VUs (auth=2, health=1, media=${media_vus}, moderation=${mod_vus}) e o cenário principal exige pelo menos ${min_main_vus} VUs (mínimo total: ${min_total_vus})." >&2
+    exit "$EXIT_USAGE"
   fi
 fi
 

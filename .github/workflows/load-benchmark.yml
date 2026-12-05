@@ -26,7 +26,7 @@ on:
         default: '5m'
         type: string
       max_vus:
-        description: 'Teto de usuários virtuais (VUs) para normal/stress (vazio usa padrão do perfil)'
+        description: 'Teto total agregado de VUs simultâneos (inclui cenários auxiliares) para normal/stress (vazio usa padrão: 30/120)'
         required: false
         default: ''
         type: string

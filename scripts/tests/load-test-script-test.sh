@@ -894,6 +894,391 @@ JSON
       inspect "/scripts/scenarios/${scenario}.js"
     assert_eq "0" "$LAST_RC" "k6 inspect deve aprovar scenarios/${scenario}.js"
   done
+
+  # Validação efetiva das opções de cenários via `k6 inspect` (orçamento total de VUs)
+  local empty_mod_dir="${stage_dir}/data-empty-mod"
+  mkdir -p "$empty_mod_dir"
+  cp "${stage_dir}/data/tokens.json" "${stage_dir}/data/auth-accounts.json" "$empty_mod_dir/"
+  python3 - "${stage_dir}/data/manifest.json" "${empty_mod_dir}/manifest.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+data["moderation_queue"] = []
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(data, fh)
+PY
+
+  inspect_and_assert_budget() {
+    local profile="$1"
+    local max_vus_env="$2"
+    local expected_total="$3"
+    local media_flag="$4"
+    local mod_flag="$5"
+    local data_dir="$6"
+    local expect_mod_scenario="$7"
+
+    run_capture "$runtime" run --rm \
+      "${user_args[@]}" \
+      --cap-drop ALL --security-opt no-new-privileges:true \
+      -e LOAD_DATA_DIR=/data \
+      -e "LOAD_MAX_VUS=${max_vus_env}" \
+      -e "LOAD_MEDIA_ENABLED=${media_flag}" \
+      -e "LOAD_MODERATION_ENABLED=${mod_flag}" \
+      -v "${stage_dir}/scripts:/scripts:${mount_ro}" \
+      -v "${data_dir}:/data:${mount_ro}" \
+      "$k6_image" \
+      inspect --include-system-env-vars --execution-requirements "/scripts/scenarios/${profile}.js"
+    assert_eq "0" "$LAST_RC" "k6 inspect ${profile} (max=${max_vus_env:-default}, media=${media_flag}, mod=${mod_flag}) deve passar"
+
+    python3 - "${TEST_ROOT}/cmd.out" "$profile" "$expected_total" "$media_flag" "$expect_mod_scenario" <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = json.load(fh)
+profile = sys.argv[2]
+expected_total = int(sys.argv[3])
+expect_media = sys.argv[4] == "true"
+expect_mod = sys.argv[5] == "true"
+
+scenarios = doc.get("scenarios") or {}
+assert "maxVUs" in doc, (
+    f"{profile}: campo obrigatório 'maxVUs' ausente no JSON do k6 inspect "
+    f"(chaves presentes: {sorted(doc.keys())})"
+)
+raw_max_vus = doc["maxVUs"]
+assert isinstance(raw_max_vus, (int, float)) and not isinstance(raw_max_vus, bool), (
+    f"{profile}: campo 'maxVUs' do k6 inspect deve ser numérico, "
+    f"obtido={raw_max_vus!r} ({type(raw_max_vus).__name__})"
+)
+assert int(raw_max_vus) == raw_max_vus and int(raw_max_vus) == expected_total, (
+    f"{profile}: k6 inspect maxVUs={raw_max_vus!r} diverge do teto esperado={expected_total} "
+    f"(media={expect_media}, mod={expect_mod})"
+)
+
+assert ("media_lifecycle" in scenarios) == expect_media, f"{profile}: media_lifecycle inesperado ({list(scenarios)})"
+assert ("moderation_lifecycle" in scenarios) == expect_mod, f"{profile}: moderation_lifecycle inesperado ({list(scenarios)})"
+
+aux_vus = 0
+for name, sc in scenarios.items():
+    if name in ("normal_traffic", "stress_ramp"):
+        continue
+    aux_vus += int(sc.get("vus", 0))
+
+expected_aux = 3 + (1 if expect_media else 0) + (1 if expect_mod else 0)
+assert aux_vus == expected_aux, f"{profile}: aux_vus={aux_vus}, esperado={expected_aux}"
+
+if profile == "normal":
+    main_vus = int(scenarios["normal_traffic"]["vus"])
+    assert main_vus >= 1, f"normal_traffic vus={main_vus} deve ser >= 1"
+    assert main_vus + aux_vus == expected_total, f"normal total={main_vus + aux_vus}, esperado={expected_total}"
+else:
+    ramp = scenarios["stress_ramp"]
+    ramp_budget = expected_total - aux_vus
+    start_vus = int(ramp["startVUs"])
+    stages = [int(s["target"]) for s in ramp["stages"]]
+    assert len(stages) == 5 and stages[-1] == 0, f"stress stages inesperados: {stages}"
+    up_stages = stages[:-1]
+    assert 1 <= start_vus <= ramp_budget, f"startVUs={start_vus} fora de [1, {ramp_budget}]"
+    assert all(1 <= t <= ramp_budget for t in up_stages), f"stages={up_stages} excedem ramp_budget={ramp_budget}"
+    assert up_stages == sorted(up_stages), f"stages={up_stages} não monotônicos"
+    assert up_stages[-1] == ramp_budget, f"pico={up_stages[-1]} != ramp_budget={ramp_budget}"
+    peak_total = max([start_vus] + up_stages) + aux_vus
+    assert peak_total == expected_total, f"stress peak_total={peak_total}, esperado={expected_total}"
+PY
+  }
+
+  local media_flag mod_flag aux_expected normal_min stress_min
+  for media_flag in false true; do
+    for mod_flag in false true; do
+      aux_expected=3
+      [[ "$media_flag" == "true" ]] && aux_expected=$((aux_expected + 1))
+      [[ "$mod_flag" == "true" ]] && aux_expected=$((aux_expected + 1))
+      normal_min=$((aux_expected + 1))
+      stress_min=$((aux_expected + 4))
+
+      inspect_and_assert_budget normal "" 30 "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+      inspect_and_assert_budget normal "$normal_min" "$normal_min" "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+      inspect_and_assert_budget normal "12" 12 "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+      inspect_and_assert_budget stress "" 120 "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+      inspect_and_assert_budget stress "$stress_min" "$stress_min" "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+      inspect_and_assert_budget stress "120" 120 "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+      inspect_and_assert_budget stress "15" 15 "$media_flag" "$mod_flag" "${stage_dir}/data" "$mod_flag"
+    done
+  done
+
+  # Fila de moderação vazia: cenário não criado e 1 VU redirecionado ao principal (incluindo mínimos exatos)
+  inspect_and_assert_budget normal "4" 4 "false" "true" "$empty_mod_dir" "false"
+  inspect_and_assert_budget normal "5" 5 "true" "true" "$empty_mod_dir" "false"
+  inspect_and_assert_budget normal "30" 30 "true" "true" "$empty_mod_dir" "false"
+  inspect_and_assert_budget stress "7" 7 "false" "true" "$empty_mod_dir" "false"
+  inspect_and_assert_budget stress "8" 8 "true" "true" "$empty_mod_dir" "false"
+  inspect_and_assert_budget stress "120" 120 "true" "true" "$empty_mod_dir" "false"
+
+  # Rejeição dentro do k6 quando --max-vus fica abaixo do mínimo
+  run_capture "$runtime" run --rm \
+    "${user_args[@]}" \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    -e LOAD_DATA_DIR=/data \
+    -e LOAD_MAX_VUS=8 \
+    -e LOAD_MEDIA_ENABLED=true \
+    -e LOAD_MODERATION_ENABLED=true \
+    -v "${stage_dir}/scripts:/scripts:${mount_ro}" \
+    -v "${stage_dir}/data:/data:${mount_ro}" \
+    "$k6_image" \
+    inspect --include-system-env-vars "/scripts/scenarios/stress.js"
+  if (( LAST_RC == 0 )); then
+    printf '    [FALHA] k6 inspect deveria rejeitar stress.js com LOAD_MAX_VUS=8 (media+mod)\n' >&2
+    return 1
+  fi
+  assert_contains "$LAST_ERR" "Orçamento insuficiente" "erro do k6 deve explicar orçamento insuficiente"
+}
+
+# ==============================================================================
+# 9. Orçamento total de VUs (--max-vus): validação CLI fail-closed e helper puro
+# ==============================================================================
+
+test_vu_budget_cli_validation_and_helper() {
+  # Validação cruzada Bash (load-test.sh) <-> JavaScript (vu-budget.js) + testes unitários do helper.
+  # Os mínimos são obtidos diretamente de vu-budget.js para detectar qualquer divergência de constantes
+  # entre o helper JS e a validação antecipada da CLI, usando --runtime invalid (sem subir containers).
+  if ! command -v node >/dev/null 2>&1; then
+    printf '    [INFO] node indisponível; executando apenas verificação básica da CLI sem consistência JS.\n'
+    run_capture "$LOAD_TEST_BIN" --profile normal --max-vus 1 --runtime invalid --report-dir "${TEST_ROOT}/rep-vu-fallback-rej"
+    assert_eq "2" "$LAST_RC" "load-test.sh deve rejeitar normal --max-vus 1 com exit 2"
+    assert_contains "$LAST_ERR" "insuficiente" "mensagem deve explicar orçamento insuficiente"
+    run_capture "$LOAD_TEST_BIN" --profile normal --max-vus 30 --runtime invalid --report-dir "${TEST_ROOT}/rep-vu-fallback-ok"
+    assert_eq "2" "$LAST_RC" "load-test.sh deve avançar até validação de runtime inválido com exit 2"
+    assert_contains "$LAST_ERR" "runtime deve ser 'docker' ou 'podman'" "orçamento válido deve alcançar validação de runtime"
+    return 0
+  fi
+
+  node --input-type=module - "${K6_DIR}/helpers/vu-budget.js" "$LOAD_TEST_BIN" "$TEST_ROOT" <<'JS'
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const [budgetModulePath, loadTestBin, testRoot] = process.argv.slice(2);
+const mod = await import(pathToFileURL(budgetModulePath).href);
+const {
+  DEFAULT_NORMAL_MAX_VUS,
+  DEFAULT_STRESS_MAX_VUS,
+  MIN_NORMAL_MAIN_VUS,
+  MIN_STRESS_RAMP_VUS,
+  MODERATION_VUS,
+  resolveNormalBudget,
+  resolveStressBudget,
+} = mod;
+
+// 1. Consistência cruzada Bash <-> JavaScript na fronteira exata (mínimo e mínimo - 1)
+//    cobrindo as 4 combinações de mídia/moderação para normal e stress, sem criar containers.
+const cliMatrix = [
+  { mediaEnabled: false, moderationEnabled: false, mFlag: '--disable-media', modFlag: '--disable-moderation' },
+  { mediaEnabled: true,  moderationEnabled: false, mFlag: '--enable-media',  modFlag: '--disable-moderation' },
+  { mediaEnabled: false, moderationEnabled: true,  mFlag: '--disable-media', modFlag: '--enable-moderation' },
+  { mediaEnabled: true,  moderationEnabled: true,  mFlag: '--enable-media',  modFlag: '--enable-moderation' },
+];
+
+const profiles = [
+  { name: 'normal', resolve: resolveNormalBudget },
+  { name: 'stress', resolve: resolveStressBudget },
+];
+
+for (const profile of profiles) {
+  for (const combo of cliMatrix) {
+    // A CLI valida antes da geração do seed, assumindo fila de moderação não vazia quando habilitada.
+    const jsBaseline = profile.resolve({
+      maxVus: 0,
+      mediaEnabled: combo.mediaEnabled,
+      moderationEnabled: combo.moderationEnabled,
+      moderationQueueLength: 1,
+    });
+    const minTotalVus = jsBaseline.minTotalVus;
+    const tag = `${profile.name}-m${combo.mediaEnabled ? 1 : 0}-mod${combo.moderationEnabled ? 1 : 0}`;
+
+    // Mínimo exato: DEVE passar pela validação de orçamento e alcançar a validação de --runtime invalid
+    const okRun = spawnSync(
+      loadTestBin,
+      [
+        '--profile', profile.name,
+        '--max-vus', String(minTotalVus),
+        combo.mFlag,
+        combo.modFlag,
+        '--runtime', 'invalid',
+        '--report-dir', `${testRoot}/rep-vu-ok-${tag}-${minTotalVus}`,
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.equal(
+      okRun.status,
+      2,
+      `[${tag}] mínimo exato (${minTotalVus}) deveria falhar apenas na validação de --runtime invalid com exit 2 (status=${okRun.status}, stderr=${okRun.stderr})`
+    );
+    assert.match(
+      okRun.stderr,
+      /runtime deve ser 'docker' ou 'podman'/,
+      `[${tag}] mínimo exato (${minTotalVus}) não alcançou validação de runtime (possível divergência Bash/JS): ${okRun.stderr}`
+    );
+    assert.doesNotMatch(
+      okRun.stderr,
+      /insuficiente/,
+      `[${tag}] mínimo exato (${minTotalVus}) foi rejeitado por orçamento insuficiente pela CLI: ${okRun.stderr}`
+    );
+
+    // Mínimo - 1: DEVE falhar ANTES da validação de runtime com exit 2 e erro de orçamento insuficiente
+    const belowMin = minTotalVus - 1;
+    const rejRun = spawnSync(
+      loadTestBin,
+      [
+        '--profile', profile.name,
+        '--max-vus', String(belowMin),
+        combo.mFlag,
+        combo.modFlag,
+        '--runtime', 'invalid',
+        '--report-dir', `${testRoot}/rep-vu-rej-${tag}-${belowMin}`,
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.equal(
+      rejRun.status,
+      2,
+      `[${tag}] abaixo do mínimo (${belowMin}) deveria falhar com exit 2 (status=${rejRun.status}, stderr=${rejRun.stderr})`
+    );
+    assert.match(
+      rejRun.stderr,
+      /insuficiente/,
+      `[${tag}] abaixo do mínimo (${belowMin}) não retornou erro de orçamento insuficiente (possível divergência Bash/JS): ${rejRun.stderr}`
+    );
+    assert.doesNotMatch(
+      rejRun.stderr,
+      /runtime deve ser 'docker' ou 'podman'/,
+      `[${tag}] abaixo do mínimo (${belowMin}) não deveria avançar até validação de runtime: ${rejRun.stderr}`
+    );
+
+    // Coerência com fila de moderação vazia: quando moderationQueueLength=0, o helper JS exige
+    // no máximo o mínimo aceito pela CLI (exatamente MODERATION_VUS a menos quando moderação está ligada)
+    // e redireciona esse VU ao cenário principal se a CLI aceitar minTotalVus.
+    const emptyQueueDef = profile.resolve({
+      maxVus: 0,
+      mediaEnabled: combo.mediaEnabled,
+      moderationEnabled: combo.moderationEnabled,
+      moderationQueueLength: 0,
+    });
+    const expectedEmptyMin = combo.moderationEnabled ? minTotalVus - MODERATION_VUS : minTotalVus;
+    assert.equal(
+      emptyQueueDef.minTotalVus,
+      expectedEmptyMin,
+      `[${tag}] mínimo com fila vazia divergente: obtido=${emptyQueueDef.minTotalVus}, esperado=${expectedEmptyMin}`
+    );
+    assert.equal(emptyQueueDef.moderationActive, false);
+
+    const emptyQueueAtCliMin = profile.resolve({
+      maxVus: minTotalVus,
+      mediaEnabled: combo.mediaEnabled,
+      moderationEnabled: combo.moderationEnabled,
+      moderationQueueLength: 0,
+    });
+    assert.equal(emptyQueueAtCliMin.peakTotalVus, minTotalVus);
+    assert.equal(emptyQueueAtCliMin.moderationActive, false);
+  }
+}
+
+// 2. Testes unitários exaustivos do helper puro vu-budget.js
+const combos = [
+  { mediaEnabled: false, moderationEnabled: false, queue: 12, expectedAux: 3 },
+  { mediaEnabled: true,  moderationEnabled: false, queue: 12, expectedAux: 4 },
+  { mediaEnabled: false, moderationEnabled: true,  queue: 12, expectedAux: 4 },
+  { mediaEnabled: true,  moderationEnabled: true,  queue: 12, expectedAux: 5 },
+  // Fila vazia: moderação não é ativada mesmo com flag true
+  { mediaEnabled: false, moderationEnabled: true,  queue: 0,  expectedAux: 3 },
+  { mediaEnabled: true,  moderationEnabled: true,  queue: 0,  expectedAux: 4 },
+];
+
+for (const c of combos) {
+  const expectModActive = c.moderationEnabled && c.queue > 0;
+
+  // Normal padrão e explícitos
+  const normDef = resolveNormalBudget({
+    maxVus: 0,
+    mediaEnabled: c.mediaEnabled,
+    moderationEnabled: c.moderationEnabled,
+    moderationQueueLength: c.queue,
+  });
+  assert.equal(normDef.totalMaxVus, DEFAULT_NORMAL_MAX_VUS);
+  assert.equal(normDef.auxVus, c.expectedAux);
+  assert.equal(normDef.moderationActive, expectModActive);
+  assert.equal(normDef.mainVus, DEFAULT_NORMAL_MAX_VUS - c.expectedAux);
+  assert.equal(normDef.peakTotalVus, DEFAULT_NORMAL_MAX_VUS);
+
+  const normMin = c.expectedAux + MIN_NORMAL_MAIN_VUS;
+  for (const target of [normMin, normMin + 1, 12, 30, 60]) {
+    const nb = resolveNormalBudget({
+      maxVus: target,
+      mediaEnabled: c.mediaEnabled,
+      moderationEnabled: c.moderationEnabled,
+      moderationQueueLength: c.queue,
+    });
+    assert.equal(nb.mainVus, target - c.expectedAux);
+    assert.equal(nb.peakTotalVus, target);
+    assert.ok(nb.peakTotalVus <= target);
+  }
+
+  assert.throws(
+    () => resolveNormalBudget({
+      maxVus: normMin - 1,
+      mediaEnabled: c.mediaEnabled,
+      moderationEnabled: c.moderationEnabled,
+      moderationQueueLength: c.queue,
+    }),
+    /Orçamento insuficiente/
+  );
+
+  // Stress padrão, 120, valores baixos válidos e abaixo do mínimo
+  const stressDef = resolveStressBudget({
+    maxVus: 0,
+    mediaEnabled: c.mediaEnabled,
+    moderationEnabled: c.moderationEnabled,
+    moderationQueueLength: c.queue,
+  });
+  assert.equal(stressDef.totalMaxVus, DEFAULT_STRESS_MAX_VUS);
+  assert.equal(stressDef.auxVus, c.expectedAux);
+  assert.equal(stressDef.moderationActive, expectModActive);
+  assert.equal(stressDef.rampMaxVus, DEFAULT_STRESS_MAX_VUS - c.expectedAux);
+  assert.equal(stressDef.peakTotalVus, DEFAULT_STRESS_MAX_VUS);
+
+  const stressMin = c.expectedAux + MIN_STRESS_RAMP_VUS;
+  for (const target of [stressMin, stressMin + 1, 10, 12, 15, 20, 25, 30, 120]) {
+    if (target < stressMin) continue;
+    const sb = resolveStressBudget({
+      maxVus: target,
+      mediaEnabled: c.mediaEnabled,
+      moderationEnabled: c.moderationEnabled,
+      moderationQueueLength: c.queue,
+    });
+    assert.equal(sb.auxVus, c.expectedAux);
+    assert.equal(sb.rampMaxVus, target - c.expectedAux);
+    assert.equal(sb.peakTotalVus, target);
+    assert.ok(sb.peakTotalVus <= target);
+    assert.ok(sb.startVUs >= 1 && sb.startVUs <= sb.rampMaxVus);
+    assert.equal(sb.stages.length, 4);
+    for (let i = 0; i < sb.stages.length; i++) {
+      assert.ok(sb.stages[i] >= 1 && sb.stages[i] <= sb.rampMaxVus);
+      if (i > 0) {
+        assert.ok(sb.stages[i] >= sb.stages[i - 1], `não monotônico: ${sb.stages}`);
+      }
+    }
+    assert.equal(sb.stages[3], sb.rampMaxVus);
+  }
+
+  assert.throws(
+    () => resolveStressBudget({
+      maxVus: stressMin - 1,
+      mediaEnabled: c.mediaEnabled,
+      moderationEnabled: c.moderationEnabled,
+      moderationQueueLength: c.queue,
+    }),
+    /Orçamento insuficiente/
+  );
+}
+JS
 }
 
 printf '=== Executando suíte de regressão de testes de carga (F2-DEPLOY-04.2) ===\n'
@@ -907,6 +1292,7 @@ run_test "5. build-report.py: deltas pg_stat_statements, 3 pools HikariCP, EXPLA
 run_test "6. Imagens pinadas por digest SHA-256, SQL READ ONLY e proibição de .env/0777/argv" test_security_invariants_and_pinned_images
 run_test "7. Validação de sintaxe dos 4 perfis k6 via k6 inspect" test_k6_scenarios_syntax_with_k6_inspect
 run_test "8. Runtime simulado: higiene de argv (M-01), TLS 0700/0600 (L-01) e cleanup de imagem (L-02)" test_runtime_wrapper_argv_hygiene_tls_perms_and_image_cleanup
+run_test "9. Orçamento total de VUs (--max-vus): validação CLI fail-closed e helper vu-budget.js" test_vu_budget_cli_validation_and_helper
 
 printf '\n=== Resumo da Suíte (load-test-script) ===\n'
 printf 'Total executados : %d\n' "$TESTS_RUN"
