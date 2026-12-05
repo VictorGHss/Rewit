@@ -76,7 +76,8 @@ done
 
 RUN_ID="migorch-$(date +%s)-$$"
 NETWORK_NAME="rewit-${RUN_ID}-net"
-IMAGE_TAG="rewit-backend:${RUN_ID}"
+EXTERNAL_IMAGE="${MIGRATION_ORCH_TEST_USE_IMAGE:-}"
+IMAGE_TAG="${EXTERNAL_IMAGE:-rewit-backend:${RUN_ID}}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rewit-${RUN_ID}.XXXXXX")"
 chmod 0755 "$WORK"
 
@@ -155,16 +156,26 @@ echo "=== F2-DEPLOY-03.5.2B: Validação em containers reais (runtime=${RUNTIME}
 
 # ------------------------------------------------------------------------------
 # 1. Build real da imagem do backend via infrastructure/docker/backend.Dockerfile
+#    (ou reutilização explícita via MIGRATION_ORCH_TEST_USE_IMAGE no CI)
 # ------------------------------------------------------------------------------
 echo "== 1. Build da imagem real (${BACKEND_DOCKERFILE})"
-BUILD_LOG="${WORK}/docker-build.log"
-if "$RUNTIME" build -f "$BACKEND_DOCKERFILE" -t "$IMAGE_TAG" "${REPO_ROOT}/backend" >"$BUILD_LOG" 2>&1; then
-  BUILT_IMAGE=1
-  pass "imagem real construída com sucesso (${IMAGE_TAG})"
+if [[ -n "$EXTERNAL_IMAGE" ]]; then
+  if "$RUNTIME" image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+    pass "reutilizando imagem real pré-construída (${IMAGE_TAG})"
+  else
+    fail "imagem informada em MIGRATION_ORCH_TEST_USE_IMAGE não encontrada: ${IMAGE_TAG}"
+    exit 1
+  fi
 else
-  cat "$BUILD_LOG" >&2
-  fail "falha no build da imagem real"
-  exit 1
+  BUILD_LOG="${WORK}/docker-build.log"
+  if "$RUNTIME" build -f "$BACKEND_DOCKERFILE" -t "$IMAGE_TAG" "${REPO_ROOT}/backend" >"$BUILD_LOG" 2>&1; then
+    BUILT_IMAGE=1
+    pass "imagem real construída com sucesso (${IMAGE_TAG})"
+  else
+    cat "$BUILD_LOG" >&2
+    fail "falha no build da imagem real"
+    exit 1
+  fi
 fi
 
 echo "== 2. Higiene da imagem construída"

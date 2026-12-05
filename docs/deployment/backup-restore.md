@@ -13,7 +13,7 @@ Para evitar qualquer ambiguidade operacional, o estado atual separa explicitamen
 | **Implementado e testado no repositório** | Script fail-closed de backup lógico autenticado [`scripts/deploy/pg-logical-backup.sh`](../../scripts/deploy/pg-logical-backup.sh) (envelope versionado `REWIT-PG-BACKUP-V1` Encrypt-then-MAC); script fail-closed de restore não destrutivo [`scripts/deploy/pg-logical-restore.sh`](../../scripts/deploy/pg-logical-restore.sh) com confirmação explícita de destino, validação abrangente de banco vazio, auditoria de menor privilégio da role de restore e coordenação pelo advisory lock canônico do `RewitMigrationRunner`; provisionamento canônico [`infrastructure/postgres/provision-backup-role.sql`](../../infrastructure/postgres/provision-backup-role.sql) com `ALTER DEFAULT PRIVILEGES` para objetos futuros; suíte descartável [`infrastructure/postgres/tests/backup-restore-drill-test.sh`](../../infrastructure/postgres/tests/backup-restore-drill-test.sh) em job paralelo dedicado no CI (`backup-restore-drill`); runbook operacional em 14 etapas. |
 | **Validado somente em laboratório descartável** | Demonstração controlada de arquivamento WAL atômico + `pg_basebackup` + recuperação PITR por `recovery_target_time` em containers e volumes descartáveis `0700` (`Parte B` de `backup-restore-drill-test.sh`). **Esta demonstração comprova apenas o mecanismo nativo do PostgreSQL 18 em laboratório e NÃO equivale a PITR gerenciado em produção.** |
 | **Dependente da escolha do provedor cloud** | Instância gerenciada de PostgreSQL 18 + PostGIS 3.6 com arquivamento contínuo de WAL e PITR gerenciado; armazenamento externo (off-host) com criptografia KMS, versionamento e imutabilidade (WORM / Object Lock) contra exclusão; agendamento automatizado de backups lógicos; replicação cross-region; monitoramento e alertas de falha de backup/WAL. |
-| **Pendente antes do go-live** | Aprovação formal do mantenedor para os valores de RPO, RTO e retenção (Seção 3); seleção do provedor cloud e coleta das evidências de homologação do PITR gerenciado (Seção 2.3); execução dos testes de carga automatizados (`F2-DEPLOY-04.2`, Seção 7). |
+| **Pendente antes do go-live** | Aprovação formal do mantenedor para os valores de RPO, RTO e retenção (Seção 3); seleção do provedor cloud e coleta das evidências de homologação do PITR gerenciado (Seção 2.3); execução dos perfis dedicados de benchmark/estresse em ambiente de homologação após a entrega da suíte `F2-DEPLOY-04.2` ([load-testing.md](load-testing.md)). |
 
 > [!IMPORTANT]
 > **PITR gerenciado em produção ainda NÃO está operacional** porque o provedor cloud de produção não foi definido. Nenhuma configuração específica de AWS RDS/Aurora, Google Cloud SQL, Azure Database for PostgreSQL, Neon ou Supabase foi inventada neste documento.
@@ -273,18 +273,18 @@ O script [`infrastructure/postgres/tests/backup-restore-drill-test.sh`](../../in
 
 ---
 
-## 7. Preparação Inicial para `F2-DEPLOY-04.2 — Testes de Carga Automatizados`
+## 7. Referência Cruzada para `F2-DEPLOY-04.2 — Testes de Carga Automatizados`
 
 > [!NOTE]
-> Esta seção registra exclusivamente a inspeção arquitetural preparatória solicitada para a próxima etapa (`F2-DEPLOY-04.2`). **Nenhuma suíte k6 ou Gatling foi implementada ainda.**
+> A etapa `F2-DEPLOY-04.2` foi implementada com **k6** em infraestrutura 100% descartável (`scripts/load-test.sh` e `infrastructure/load-tests/`). Consulte o documento canônico [load-testing.md](load-testing.md) para a arquitetura, perfis, métricas e baseline empírica. O inventário abaixo foi reconciliado com os contratos reais dos controllers.
 
-### 7.1 Endpoints Críticos Candidatos a Carga
+### 7.1 Endpoints Críticos Exercitados na Suíte de Carga
 
-Com base nos 36 controllers REST atuais em `backend/src/main/java/com/rewit/presentation/controller/`:
+Com base nos **35 controllers REST** atuais em `backend/src/main/java/com/rewit/presentation/controller/`:
 
-| Categoria | Endpoints candidatos | Perfil de carga e gargalo principal esperado |
+| Categoria | Endpoints reais | Perfil de carga e gargalo principal esperado |
 | :--- | :--- | :--- |
-| **Leitura / descoberta geográfica** | `GET /api/v1/places/{id}`, `GET /api/v1/places/nearby`, `GET /api/v1/places/{placeId}/reviews`, `GET /api/v1/places/{placeId}/media` | Alta taxa de leitura; índices PostGIS `GIST` (`ST_DWithin` / `ST_Distance`), paginação e projeções sem N+1 |
+| **Leitura / descoberta geográfica** | `GET /api/v1/places/{id}`, `GET /api/v1/places/nearby`, `GET /api/v1/targets/{id}/reviews`, `GET /api/v1/places/{placeId}/media` | Alta taxa de leitura; índices PostGIS `GIST` (`ST_DWithin` / `ST_Distance`), paginação e projeções sem N+1 |
 | **Busca textual no catálogo** | `GET /api/v1/search` (`CatalogSearchController`) | Índices GIN trigram (`V22`, `rewit_search_normalize`, `unaccent`); sensível a termos curtos e cardinalidade |
 | **Feed e rankings** | `GET /api/v2/feed` (`FeedV2Controller`), `GET /api/v1/rankings/{check-ins\|places-explored\|helpful-votes}` | Candidate retrieval, hidratação em lote (`FeedV2Hydrator`), fallback de cold start e agregações |
 | **Leitura de avaliações e discussões** | `GET /api/v1/reviews/{id}`, `GET /api/v1/reviews/{reviewId}/discussions` | Montagem de árvore de discussões no servidor e regras de visibilidade/tombstone por leitor |

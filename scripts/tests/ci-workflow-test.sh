@@ -636,6 +636,114 @@ test_backup_restore_drill_scope_detection() {
   (( failures == 0 ))
 }
 
+# ==============================================================================
+# 12. Escopo `load_smoke` e governança de `load-benchmark.yml` (F2-DEPLOY-04.2)
+# ==============================================================================
+
+test_load_smoke_scope_and_benchmark_workflow() {
+  local trigger_paths=(
+    "scripts/load-test.sh"
+    "infrastructure/load-tests/k6/scenarios/smoke.js"
+    "infrastructure/docker/backend.Dockerfile"
+    "backend/src/main/resources/application-prod.yml"
+    "backend/src/main/resources/db/migration/V47__load_trigger.sql"
+  )
+
+  local rel_path head_sha gh_out out_content
+  local failures=0
+  for rel_path in "${trigger_paths[@]}"; do
+    init_case_repo
+    mkdir -p -- "$(dirname "${CASE_REPO}/${rel_path}")"
+    printf '# fixture %s\n' "$rel_path" > "${CASE_REPO}/${rel_path}"
+    LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" add "$rel_path"
+    LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" commit -q -m "feat(deploy): testar escopo load_smoke"
+    head_sha="$(LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" rev-parse HEAD)"
+
+    gh_out="${CASE_DIR}/load-smoke-scope.out"
+    run_cmd_in "$CASE_REPO" "$PATH" \
+      "$DETECT_CHANGES_BIN" \
+      --event pull_request \
+      --expected-head "$head_sha" \
+      --base "$BASE_SHA" \
+      --output "$gh_out"
+
+    assert_eq "0" "$LAST_RC" "detect-changes em ${rel_path} deve concluir com 0" || failures=$((failures + 1))
+    out_content="$(cat "$gh_out")"
+    assert_contains "$out_content" "backend=true" "${rel_path} deve ativar backend=true" || failures=$((failures + 1))
+    assert_contains "$out_content" "load_smoke=true" "${rel_path} deve ativar load_smoke=true" || failures=$((failures + 1))
+    assert_contains "$out_content" "admin=false" "${rel_path} não deve ativar admin" || failures=$((failures + 1))
+    assert_contains "$out_content" "mobile=false" "${rel_path} não deve ativar mobile" || failures=$((failures + 1))
+  done
+
+  # Alteração em backend/src/App.java ativa load_smoke=true (smoke de regressão do backend),
+  # sem ativar migration_container nem backup_restore_drill
+  init_case_repo
+  printf '// ajuste comum de backend\n' >> "${CASE_REPO}/backend/src/App.java"
+  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" add backend/src/App.java
+  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" commit -q -m "fix(backend): ajuste de regra no backend"
+  head_sha="$(LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" rev-parse HEAD)"
+
+  gh_out="${CASE_DIR}/load-smoke-backend.out"
+  run_cmd_in "$CASE_REPO" "$PATH" \
+    "$DETECT_CHANGES_BIN" \
+    --event pull_request \
+    --expected-head "$head_sha" \
+    --base "$BASE_SHA" \
+    --output "$gh_out"
+
+  assert_eq "0" "$LAST_RC" "detect-changes em backend/src/App.java deve concluir com 0" || failures=$((failures + 1))
+  out_content="$(cat "$gh_out")"
+  assert_contains "$out_content" "backend=true" "backend/src/App.java deve ativar backend=true" || failures=$((failures + 1))
+  assert_contains "$out_content" "load_smoke=true" "backend/src/App.java deve ativar load_smoke=true" || failures=$((failures + 1))
+
+  # Alteração apenas em docs/ ou apps/admin/ não deve disparar load_smoke
+  init_case_repo
+  printf 'atualizacao de docs\n' >> "${CASE_REPO}/docs/readme.md"
+  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" add docs/readme.md
+  LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" commit -q -m "docs: atualizar documento sem carga"
+  head_sha="$(LC_ALL=C "$REAL_GIT_BIN" -C "$CASE_REPO" rev-parse HEAD)"
+
+  gh_out="${CASE_DIR}/load-smoke-docs-skip.out"
+  run_cmd_in "$CASE_REPO" "$PATH" \
+    "$DETECT_CHANGES_BIN" \
+    --event pull_request \
+    --expected-head "$head_sha" \
+    --base "$BASE_SHA" \
+    --output "$gh_out"
+
+  assert_eq "0" "$LAST_RC" "detect-changes em docs/readme.md deve concluir com 0" || failures=$((failures + 1))
+  out_content="$(cat "$gh_out")"
+  assert_contains "$out_content" "backend=false" "docs/readme.md não deve ativar backend" || failures=$((failures + 1))
+  assert_contains "$out_content" "load_smoke=false" "docs/readme.md não deve disparar load_smoke" || failures=$((failures + 1))
+
+  # Verifica que load-benchmark.yml é exclusivamente manual (workflow_dispatch), sem pull_request/push,
+  # publica apenas os 4 relatórios seguros via upload-artifact pinado por SHA (M-02) e aceita normal/saturation/stress (L-03)
+  local bench_wf="${REPO_ROOT}/.github/workflows/load-benchmark.yml"
+  local ci_wf="${REPO_ROOT}/.github/workflows/ci.yml"
+  if [[ ! -f "$bench_wf" || ! -f "$ci_wf" ]]; then
+    printf '    [FALHA] workflow ausente (%s ou %s)\n' "$bench_wf" "$ci_wf" >&2
+    return 1
+  fi
+  local bench_content ci_content
+  bench_content="$(cat "$bench_wf")"
+  ci_content="$(cat "$ci_wf")"
+  assert_contains "$bench_content" "workflow_dispatch:" "load-benchmark.yml deve declarar workflow_dispatch" || failures=$((failures + 1))
+  assert_contains "$bench_content" "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" "load-benchmark.yml deve pinar upload-artifact por SHA" || failures=$((failures + 1))
+  assert_contains "$bench_content" "retention-days: 14" "load-benchmark.yml deve manter retenção de 14 dias" || failures=$((failures + 1))
+  assert_contains "$ci_content" "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" "ci.yml deve pinar upload-artifact por SHA" || failures=$((failures + 1))
+  assert_contains "$ci_content" "retention-days: 7" "ci.yml deve manter retenção de 7 dias para smoke" || failures=$((failures + 1))
+  if grep -Eq '^[[:space:]]*(pull_request|push|schedule):' "$bench_wf"; then
+    printf '    [FALHA] load-benchmark.yml não pode conter gatilhos pull_request, push ou schedule\n' >&2
+    failures=$((failures + 1))
+  fi
+  if grep -Eq '(tokens\.json|auth-accounts\.json|truststore\.p12|\.key)' "$bench_wf" "$ci_wf"; then
+    printf '    [FALHA] workflows não podem referenciar arquivos sensíveis em upload-artifact\n' >&2
+    failures=$((failures + 1))
+  fi
+
+  (( failures == 0 ))
+}
+
 printf '=== Executando suíte descartável de regressão dos helpers de CI (Fase 5 R1) ===\n'
 printf 'Diretório temporário isolado: %s\n\n' "$TEST_ROOT"
 
@@ -650,6 +758,7 @@ run_test "8. Caminhos com espaços, tab, aspas, Unicode e quebra de linha são t
 run_test "9. Escopo migration_container ativa para scripts/deploy/* sem duplicar PRs comuns" test_migration_container_scope_detection
 run_test "10. Regressão M-01: caminhos do contrato de produção ativam migration_container (adição e remoção)" test_m01_production_contract_paths_trigger_migration_container
 run_test "11. Escopo backup_restore_drill ativa para backup/restore, PG e migrations sem duplicar PRs comuns" test_backup_restore_drill_scope_detection
+run_test "12. Escopo load_smoke e governança workflow_dispatch-only de load-benchmark.yml" test_load_smoke_scope_and_benchmark_workflow
 
 printf '\n=== Resumo da Suíte (ci-workflow) ===\n'
 printf 'Total executados : %d\n' "$TESTS_RUN"
